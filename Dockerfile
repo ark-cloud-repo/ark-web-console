@@ -1,5 +1,7 @@
 FROM node:22-alpine AS builder
 WORKDIR /src
+COPY ark-proto/package.json ark-proto/package-lock.json ./ark-proto/
+RUN cd /src/ark-proto && npm ci
 COPY ark-proto/gen/ts ./ark-proto/gen/ts
 COPY ark-web-console/package.json ark-web-console/package-lock.json ./ark-web-console/
 WORKDIR /src/ark-web-console
