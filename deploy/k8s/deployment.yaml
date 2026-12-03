@@ -6,7 +6,7 @@ metadata:
   labels:
     app: ark-web-console
 spec:
-  replicas: 2
+  replicas: 1
   selector:
     matchLabels:
       app: ark-web-console
@@ -15,33 +15,66 @@ spec:
       labels:
         app: ark-web-console
     spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 101
+        runAsGroup: 101
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: web-console
           image: ghcr.io/ark-cloud-repo/ark-web-console:latest
           imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            runAsNonRoot: true
+            runAsUser: 101
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
           env:
             - name: ARK_CONTROL_PLANE_UPSTREAM
-              value: http://ark-control-plane.ark-system.svc.cluster.local:8080
+              value: https://ark-control-plane.ark-system.svc.cluster.local:8443
           ports:
             - name: http
-              containerPort: 80
+              containerPort: 8080
               protocol: TCP
+            - name: https
+              containerPort: 8443
+              protocol: TCP
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: nginx-cache
+              mountPath: /var/cache/nginx
+            - name: nginx-conf
+              mountPath: /etc/nginx/conf.d
           readinessProbe:
             httpGet:
-              path: /
+              path: /healthz
               port: http
             initialDelaySeconds: 3
             periodSeconds: 10
           livenessProbe:
             httpGet:
-              path: /
+              path: /healthz
               port: http
             initialDelaySeconds: 10
             periodSeconds: 20
           resources:
             requests:
-              cpu: 50m
-              memory: 64Mi
+              cpu: 5m
+              memory: 16Mi
             limits:
-              cpu: 250m
-              memory: 128Mi
+              cpu: 200m
+              memory: 32Mi
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: nginx-cache
+          emptyDir: {}
+        - name: nginx-conf
+          emptyDir: {}

@@ -1,5 +1,6 @@
 import { useEffect } from "react";
 import { AuditHistoryModal } from "./components/AuditHistoryModal";
+import { LoginModal } from "./components/LoginModal";
 import { OnDemandConsole } from "./components/OnDemandConsole";
 import { QuickJumperModal } from "./components/QuickJumperModal";
 import { ResourceInspector } from "./components/ResourceInspector";
@@ -47,6 +48,7 @@ export function App() {
       <SingleNodeUpgradeModal />
       <QuickJumperModal />
       <OnDemandConsole />
+      <LoginModal />
     </>
   );
 }

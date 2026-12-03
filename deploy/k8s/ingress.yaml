@@ -4,6 +4,7 @@ metadata:
   name: ark-web-console
   namespace: ark-system
   annotations:
+    nginx.ingress.kubernetes.io/backend-protocol: "HTTPS"
     nginx.ingress.kubernetes.io/proxy-buffering: "off"
     nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
     nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
@@ -18,4 +19,4 @@ spec:
               service:
                 name: ark-web-console
                 port:
-                  number: 80
+                  number: 443

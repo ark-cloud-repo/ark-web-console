@@ -1,7 +1,8 @@
 import { useId, useState } from "react";
-import { ArrowUpCircle } from "lucide-react";
+import { ArrowUpCircle, Plus } from "lucide-react";
 import { type Node, NodeRole } from "@ark/proto/ark/v1/node_pb";
 import { nodeClient } from "../api/client";
+import { AddNodeModal } from "../components/AddNodeModal";
 import { useClusterStore } from "../store/clusterStore";
 import { formatMibToGib, nodeRoleLabel } from "../utils/format";
 
@@ -23,6 +24,7 @@ export function NodesView() {
 
   const [busyNode, setBusyNode] = useState<string | null>(null);
   const [roleError, setRoleError] = useState<string | null>(null);
+  const [addNodeOpen, setAddNodeOpen] = useState(false);
   const tableHeadingId = useId();
 
   const handleToggleRole = async (node: Node, role: NodeRole) => {
@@ -60,6 +62,15 @@ export function NodesView() {
             {singleNodeCluster || nodes.length <= 1 ? "Single-Node Mode" : "Multi-Node HA"}
           </span>
         </div>
+
+        <button
+          type="button"
+          onClick={() => setAddNodeOpen(true)}
+          className="inline-flex h-7 items-center gap-1.5 rounded-[4px] bg-[#8b5cf6] px-3 text-[12px] font-medium text-[#fafafa] hover:bg-[#a78bfa]"
+        >
+          <Plus className="h-3.5 w-3.5" />
+          <span>Add Node</span>
+        </button>
       </div>
 
       {roleError ? (
@@ -191,6 +202,8 @@ export function NodesView() {
           </tbody>
         </table>
       </div>
+
+      <AddNodeModal open={addNodeOpen} onClose={() => setAddNodeOpen(false)} />
     </div>
   );
 }

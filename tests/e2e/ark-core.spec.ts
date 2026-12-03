@@ -535,6 +535,18 @@ async function setupControlPlaneMocks(page: Page, state: MockState) {
       return jsonOk({ phase: 4, upgradeId: "upg-01" });
     }
 
+    if (url.endsWith("NodeService/CreateJoinToken")) {
+      return jsonOk({
+        token: "ark-join-9f8e7d6c5b4a",
+        joinUrl: "https://192.168.10.11:8443/join",
+        clusterEndpoint: "https://192.168.10.11:6443",
+        role: body.role ?? 3,
+        expiresAtRfc3339: "2026-12-03T12:00:00Z",
+        caFingerprint:
+          "sha256:9d4e2f1a8c7b6e5d4c3b2a1f0e9d8c7b6a5f4e3d2c1b0a9f8e7d6c5b4a3f2e1d",
+      });
+    }
+
     if (url.endsWith("NodeService/WatchNodeUpgrade")) {
       const payload = Buffer.concat([
         encodeConnectFrame({
@@ -712,5 +724,87 @@ test.describe("Ark Web Console Phase 1 Classic Core", () => {
 
     await consoleWin.getByRole("button", { name: "Close Console" }).click();
     await expect(page.getByTestId("on-demand-console")).toHaveCount(0);
+  });
+
+  test("add node modal generates worker join token and displays TLS CA fingerprint", async ({
+    page,
+  }) => {
+    const state = createInitialState();
+    await setupControlPlaneMocks(page, state);
+    await page.goto("/");
+
+    await page.getByRole("button", { name: /Nodes/ }).click();
+    await page.getByRole("button", { name: "Add Node" }).click();
+
+    const modal = page.getByTestId("add-node-modal");
+    await expect(modal).toBeVisible();
+
+    const workerRadio = modal.getByRole("radio", { name: /Worker Only/ });
+    await workerRadio.check();
+    await expect(workerRadio).toBeChecked();
+
+    await modal.getByRole("button", { name: "Generate Join Token" }).click();
+
+    const result = modal.getByTestId("join-token-result");
+    await expect(result).toBeVisible();
+    await expect(result).toContainText("ark-join-9f8e7d6c5b4a");
+    await expect(result).toContainText("https://192.168.10.11:8443/join");
+    await expect(result).toContainText(
+      "sha256:9d4e2f1a8c7b6e5d4c3b2a1f0e9d8c7b6a5f4e3d2c1b0a9f8e7d6c5b4a3f2e1d"
+    );
+    await expect(result).toContainText("ark-installer --mode join");
+  });
+
+  test("login dialog opens on 401 Unauthenticated and authenticates via JWT endpoint", async ({
+    page,
+  }) => {
+    const state = createInitialState();
+    let authed = false;
+
+    await page.route("http://localhost:8080/api/v1/auth/login", async (route) => {
+      const req = route.request();
+      if (req.method() === "OPTIONS") {
+        return route.fulfill({ status: 204, headers: CORS_HEADERS });
+      }
+      authed = true;
+      return route.fulfill({
+        status: 200,
+        headers: CORS_HEADERS,
+        contentType: "application/json",
+        body: JSON.stringify({ token: "jwt-mock-token-v020", username: "admin" }),
+      });
+    });
+
+    await setupControlPlaneMocks(page, state);
+    await page.route(/^http:\/\/localhost:8080\/ark\.v1\./, async (route) => {
+      const req = route.request();
+      if (req.method() === "OPTIONS") {
+        return route.fulfill({ status: 204, headers: CORS_HEADERS });
+      }
+      const authHeader = req.headers()["authorization"] ?? "";
+      if (!authed || authHeader !== "Bearer jwt-mock-token-v020") {
+        return route.fulfill({
+          status: 401,
+          headers: CORS_HEADERS,
+          contentType: "application/json",
+          body: JSON.stringify({ code: "unauthenticated", message: "JWT required" }),
+        });
+      }
+      return route.fallback();
+    });
+
+    await page.goto("/");
+
+    const loginModal = page.getByTestId("login-modal");
+    await expect(loginModal).toBeVisible();
+
+    await loginModal.getByLabel("Username").fill("admin");
+    await loginModal.getByLabel("Password").fill("ark-secret");
+    await loginModal.getByRole("button", { name: "Sign In" }).click();
+
+    await expect(loginModal).not.toBeVisible();
+    await expect(
+      page.getByRole("cell", { name: "vm-db-primary-01", exact: true })
+    ).toBeVisible();
   });
 });

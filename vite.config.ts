@@ -17,4 +17,19 @@ export default defineConfig({
       allow: [".."],
     },
   },
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          "react-vendor": ["react", "react-dom", "react-dom/client"],
+          "rpc-vendor": [
+            "@bufbuild/protobuf",
+            "@connectrpc/connect",
+            "@connectrpc/connect-web",
+          ],
+          "ui-vendor": ["lucide-react", "zustand"],
+        },
+      },
+    },
+  },
 });

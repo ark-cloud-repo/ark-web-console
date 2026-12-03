@@ -16,6 +16,7 @@ import {
   networkClient,
   nodeClient,
   pluginClient,
+  registerUnauthorizedHandler,
   storageClient,
   workloadClient,
 } from "../api/client";
@@ -64,6 +65,7 @@ export interface ClusterState {
   createWorkloadOpen: boolean;
   createSubnetOpen: boolean;
   createVolumeOpen: boolean;
+  authRequired: boolean;
   setActiveTenant: (tenant: string) => void;
   setActiveNav: (nav: ActiveNav) => void;
   setSelectedResource: (res: SelectedResource | null) => void;
@@ -74,6 +76,7 @@ export interface ClusterState {
   setCreateWorkloadOpen: (open: boolean) => void;
   setCreateSubnetOpen: (open: boolean) => void;
   setCreateVolumeOpen: (open: boolean) => void;
+  setAuthRequired: (required: boolean) => void;
   addSnapshot: (snapshot: VolumeSnapshot) => void;
   applyMutationReceipt: (receipt?: MutationReceipt, activity?: ActivityEvent) => void;
   refreshAll: () => Promise<void>;
@@ -141,6 +144,7 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
   createWorkloadOpen: false,
   createSubnetOpen: false,
   createVolumeOpen: false,
+  authRequired: false,
 
   setActiveTenant: (tenant) => {
     set({ activeTenant: tenant, selectedResource: null, consoleSession: null });
@@ -156,6 +160,7 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
   setCreateWorkloadOpen: (open) => set({ createWorkloadOpen: open }),
   setCreateSubnetOpen: (open) => set({ createSubnetOpen: open }),
   setCreateVolumeOpen: (open) => set({ createVolumeOpen: open }),
+  setAuthRequired: (required) => set({ authRequired: required }),
 
   addSnapshot: (snapshot) =>
     set((state) => ({
@@ -266,6 +271,10 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
 
     const runWorkloadStream = async () => {
       while (!controller.signal.aborted) {
+        if (get().authRequired) {
+          await new Promise((resolve) => setTimeout(resolve, 3000));
+          continue;
+        }
         const tenantId = get().activeTenant;
         try {
           for await (const msg of workloadClient.watchWorkloads(
@@ -307,6 +316,10 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
 
     const runActivityStream = async () => {
       while (!controller.signal.aborted) {
+        if (get().authRequired) {
+          await new Promise((resolve) => setTimeout(resolve, 3000));
+          continue;
+        }
         const tenantId = get().activeTenant;
         try {
           for await (const msg of activityClient.watchActivities(
@@ -342,3 +355,7 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
     };
   },
 }));
+
+registerUnauthorizedHandler(() => {
+  useClusterStore.getState().setAuthRequired(true);
+});

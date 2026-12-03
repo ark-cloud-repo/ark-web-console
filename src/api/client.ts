@@ -1,4 +1,9 @@
-import { createClient } from "@connectrpc/connect";
+import {
+  Code,
+  ConnectError,
+  createClient,
+  type Interceptor,
+} from "@connectrpc/connect";
 import { createConnectTransport } from "@connectrpc/connect-web";
 import { ActivityService } from "@ark/proto/ark/v1/activity_pb";
 import { NetworkService } from "@ark/proto/ark/v1/network_pb";
@@ -8,14 +13,149 @@ import { StorageService } from "@ark/proto/ark/v1/storage_pb";
 import { TransactionService } from "@ark/proto/ark/v1/transaction_pb";
 import { WorkloadService } from "@ark/proto/ark/v1/workload_pb";
 
+const AUTH_TOKEN_KEY = "ark_auth_token";
+
 const rawBaseUrl = import.meta.env.VITE_API_BASE_URL;
 export const apiBaseUrl =
   rawBaseUrl === ""
     ? window.location.origin
     : (rawBaseUrl ?? "http://localhost:8080");
 
+let unauthorizedHandler: (() => void) | null = null;
+
+export function registerUnauthorizedHandler(handler: () => void): void {
+  unauthorizedHandler = handler;
+}
+
+export function getAuthToken(): string | null {
+  try {
+    return window.localStorage.getItem(AUTH_TOKEN_KEY);
+  } catch {
+    return null;
+  }
+}
+
+export function setAuthToken(token: string): void {
+  try {
+    window.localStorage.setItem(AUTH_TOKEN_KEY, token);
+  } catch {
+    return;
+  }
+}
+
+export function clearAuthToken(): void {
+  try {
+    window.localStorage.removeItem(AUTH_TOKEN_KEY);
+  } catch {
+    return;
+  }
+}
+
+const authInterceptor: Interceptor = (next) => async (req) => {
+  const token = getAuthToken();
+  if (token) {
+    req.header.set("Authorization", `Bearer ${token}`);
+  }
+  try {
+    return await next(req);
+  } catch (err) {
+    if (
+      (err instanceof ConnectError && err.code === Code.Unauthenticated) ||
+      (typeof err === "object" &&
+        err !== null &&
+        "status" in err &&
+        (err as { status?: number }).status === 401)
+    ) {
+      clearAuthToken();
+      unauthorizedHandler?.();
+    }
+    throw err;
+  }
+};
+
+export interface LoginResult {
+  token: string;
+  username: string;
+}
+
+export interface AuthStatusResult {
+  authenticated: boolean;
+  username?: string;
+}
+
+export async function loginWithPassword(
+  username: string,
+  password: string
+): Promise<LoginResult> {
+  const res = await fetch(`${apiBaseUrl}/api/v1/auth/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ username, password }),
+  });
+  let payload: Record<string, unknown> = {};
+  try {
+    payload = (await res.json()) as Record<string, unknown>;
+  } catch {
+    payload = {};
+  }
+  if (!res.ok) {
+    const message =
+      typeof payload.error === "string"
+        ? payload.error
+        : typeof payload.message === "string"
+          ? payload.message
+          : `Authentication failed (${res.status})`;
+    throw new Error(message);
+  }
+  const token =
+    typeof payload.token === "string"
+      ? payload.token
+      : typeof payload.accessToken === "string"
+        ? payload.accessToken
+        : typeof payload.access_token === "string"
+          ? payload.access_token
+          : "";
+  if (!token) {
+    throw new Error("Missing authentication token in response");
+  }
+  setAuthToken(token);
+  const resolvedUser =
+    typeof payload.username === "string" ? payload.username : username;
+  return { token, username: resolvedUser };
+}
+
+export async function checkAuthStatus(): Promise<AuthStatusResult> {
+  const token = getAuthToken();
+  const headers: Record<string, string> = {};
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+  const res = await fetch(`${apiBaseUrl}/api/v1/auth/me`, {
+    method: "GET",
+    headers,
+  });
+  if (res.status === 401) {
+    clearAuthToken();
+    unauthorizedHandler?.();
+    return { authenticated: false };
+  }
+  if (!res.ok) {
+    return { authenticated: false };
+  }
+  try {
+    const data = (await res.json()) as Record<string, unknown>;
+    return {
+      authenticated: true,
+      username: typeof data.username === "string" ? data.username : undefined,
+    };
+  } catch {
+    return { authenticated: true };
+  }
+}
+
 export const transport = createConnectTransport({
   baseUrl: apiBaseUrl,
+  interceptors: [authInterceptor],
 });
 
 export const workloadClient = createClient(WorkloadService, transport);
