@@ -16,7 +16,26 @@ import {
   volumeStatusLabel,
 } from "../utils/format";
 
-type CsiAdapter = "Longhorn" | "Rook-Ceph";
+function classifyCsiBackend(driver: string): string {
+  const lower = driver.toLowerCase();
+  if (lower.includes("local-path") || lower.includes("hostpath")) return "Local";
+  if (lower.includes("longhorn")) return "Longhorn";
+  if (lower.includes("ceph") || lower.includes("rook")) return "Ceph";
+  if (lower.includes("nfs")) return "NFS";
+  if (
+    lower.includes("iscsi") ||
+    lower.includes("democratic-csi") ||
+    lower.includes("san") ||
+    lower.includes("fc") ||
+    lower.includes("trident") ||
+    lower.includes("powerstore") ||
+    lower.includes("purestorage") ||
+    lower.includes("synology")
+  ) {
+    return "iSCSI / SAN";
+  }
+  return driver || "CSI";
+}
 
 export function StorageView() {
   const activeTenant = useClusterStore((s) => s.activeTenant);
@@ -36,7 +55,7 @@ export function StorageView() {
   const validating = useTransactionStore((s) => s.validating);
   const committing = useTransactionStore((s) => s.committing);
 
-  const [csiAdapter, setCsiAdapter] = useState<CsiAdapter>("Longhorn");
+  const [csiAdapter, setCsiAdapter] = useState<string>("All");
   const [volName, setVolName] = useState("");
   const [poolName, setPoolName] = useState("");
   const [sizeGib, setSizeGib] = useState("100");
@@ -51,25 +70,32 @@ export function StorageView() {
   const snapTableId = useId();
   const drawerHeadingId = useId();
 
-  const matchingPools = storagePools.filter((pool) => {
-    const driver = pool.csiDriver.toLowerCase();
-    if (csiAdapter === "Longhorn") {
-      return driver.includes("longhorn") || storagePools.length === 0;
-    }
-    return driver.includes("ceph") || driver.includes("rook");
-  });
+  const backendFilters = [
+    "All",
+    ...Array.from(new Set(storagePools.map((p) => classifyCsiBackend(p.csiDriver)))),
+  ];
+
+  const matchingPools =
+    csiAdapter === "All"
+      ? storagePools
+      : storagePools.filter((pool) => classifyCsiBackend(pool.csiDriver) === csiAdapter);
 
   const activePoolNames = new Set(matchingPools.map((p) => p.name));
   const filteredVolumes =
-    matchingPools.length > 0
-      ? volumes.filter((v) => activePoolNames.has(v.poolName))
-      : volumes;
+    csiAdapter === "All"
+      ? volumes
+      : volumes.filter((v) => activePoolNames.has(v.poolName));
 
   useEffect(() => {
-    if (!poolName && matchingPools.length > 0) {
-      setPoolName(matchingPools[0].name);
-    } else if (!poolName && storagePools.length > 0) {
-      setPoolName(storagePools[0].name);
+    const defaultPool = storagePools.find((p) => p.defaultPool);
+    if (!poolName) {
+      if (defaultPool) {
+        setPoolName(defaultPool.name);
+      } else if (matchingPools.length > 0) {
+        setPoolName(matchingPools[0].name);
+      } else if (storagePools.length > 0) {
+        setPoolName(storagePools[0].name);
+      }
     }
   }, [matchingPools, storagePools, poolName]);
 
@@ -81,7 +107,12 @@ export function StorageView() {
       targetName: volName.trim() || "draft-volume",
       spec: {
         name: volName.trim(),
-        pool_name: poolName || matchingPools[0]?.name || "longhorn-nvme",
+        pool_name:
+          poolName ||
+          storagePools.find((p) => p.defaultPool)?.name ||
+          matchingPools[0]?.name ||
+          storagePools[0]?.name ||
+          "local-path",
         size_gib: Number.parseInt(sizeGib, 10) || 20,
         access_mode: accessMode === VolumeAccessMode.RWX ? "RWX" : "RWO",
       },
@@ -183,7 +214,7 @@ export function StorageView() {
             aria-label="Active CSI Adapter"
             className="flex items-center gap-1 rounded-[4px] border border-[#27272a] bg-[#18181b] p-0.5"
           >
-            {(["Longhorn", "Rook-Ceph"] as const).map((adapter) => (
+            {backendFilters.map((adapter) => (
               <button
                 key={adapter}
                 type="button"
@@ -218,7 +249,7 @@ export function StorageView() {
       ) : null}
 
       <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
-        {(matchingPools.length > 0 ? matchingPools : storagePools).map((pool) => {
+        {(csiAdapter === "All" ? storagePools : matchingPools).map((pool) => {
           const pct =
             pool.totalBytes > 0n
               ? Math.round((Number(pool.usedBytes) / Number(pool.totalBytes)) * 100)
@@ -228,17 +259,25 @@ export function StorageView() {
               key={pool.name}
               className="rounded-[4px] border border-[#27272a] bg-[#18181b] p-3"
             >
-              <div className="flex items-center justify-between">
-                <span className="mono-telemetry text-[12px] font-medium text-[#fafafa]">
-                  {pool.name}
-                </span>
-                <span className="mono-telemetry text-[10px] text-[#a78bfa]">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5">
+                  <span className="mono-telemetry text-[12px] font-medium text-[#fafafa]">
+                    {pool.name}
+                  </span>
+                  {pool.defaultPool ? (
+                    <span className="rounded-[4px] bg-[#8b5cf6]/20 px-1.5 py-0.5 text-[10px] font-medium text-[#a78bfa]">
+                      DEFAULT
+                    </span>
+                  ) : null}
+                </div>
+                <span className="mono-telemetry text-[10px] text-[#38bdf8]">
                   {pool.supportsRwx ? "RWX" : "RWO"}
                 </span>
               </div>
               <div className="mono-telemetry mt-1 text-[11px] text-[#a1a1aa]">
-                {pool.csiDriver} · {formatBytesGiB(pool.usedBytes)} /{" "}
-                {formatBytesGiB(pool.totalBytes)} ({pct}%)
+                {pool.totalBytes > 0n
+                  ? `${pool.csiDriver} · ${formatBytesGiB(pool.usedBytes)} / ${formatBytesGiB(pool.totalBytes)} (${pct}%)`
+                  : `${pool.csiDriver} · Dynamic CSI`}
               </div>
               <div className="mt-2 h-1 w-full rounded-[4px] bg-[#09090b]">
                 <div

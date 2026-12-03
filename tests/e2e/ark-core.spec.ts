@@ -807,4 +807,65 @@ test.describe("Ark Web Console Phase 1 Classic Core", () => {
       page.getByRole("cell", { name: "vm-db-primary-01", exact: true })
     ).toBeVisible();
   });
+
+  test("storage view dynamically classifies local, NFS, iSCSI/SAN, and Ceph CSI backends", async ({
+    page,
+  }) => {
+    const state = createInitialState();
+    state.pools = [
+      {
+        name: "local-path",
+        csiDriver: "rancher.io/local-path",
+        totalBytes: "0",
+        usedBytes: "0",
+        supportsRwx: false,
+        defaultPool: true,
+      },
+      {
+        name: "nfs-nas",
+        csiDriver: "nfs.csi.k8s.io",
+        totalBytes: "4398046511104",
+        usedBytes: "549755813888",
+        supportsRwx: true,
+        defaultPool: false,
+      },
+      {
+        name: "iscsi-san",
+        csiDriver: "org.democratic-csi.iscsi",
+        totalBytes: "8796093022208",
+        usedBytes: "1099511627776",
+        supportsRwx: false,
+        defaultPool: false,
+      },
+      {
+        name: "ceph-rbd",
+        csiDriver: "rook-ceph.rbd.csi.ceph.com",
+        totalBytes: "8796093022208",
+        usedBytes: "2199023255552",
+        supportsRwx: false,
+        defaultPool: false,
+      },
+    ];
+    await setupControlPlaneMocks(page, state);
+    await page.goto("/");
+
+    await page.getByRole("button", { name: /Storage/ }).click();
+    await expect(page.getByText("DEFAULT", { exact: true })).toBeVisible();
+    await expect(page.getByText("rancher.io/local-path · Dynamic CSI")).toBeVisible();
+
+    const filterGroup = page.getByRole("group", { name: "Active CSI Adapter" });
+    for (const label of ["All", "Local", "NFS", "iSCSI / SAN", "Ceph"]) {
+      await expect(filterGroup.getByRole("button", { name: label })).toBeVisible();
+    }
+
+    await filterGroup.getByRole("button", { name: "iSCSI / SAN" }).click();
+    await expect(page.getByText("org.democratic-csi.iscsi")).toBeVisible();
+    await expect(page.getByText("nfs.csi.k8s.io")).toHaveCount(0);
+
+    await filterGroup.getByRole("button", { name: "All" }).click();
+    await page.getByRole("button", { name: "New Volume" }).click();
+    const poolSelect = page.getByLabel("Storage Pool");
+    await expect(poolSelect).toHaveValue("local-path");
+    await expect(poolSelect.locator("option")).toHaveCount(4);
+  });
 });
