@@ -74,13 +74,18 @@ export function CreateWorkloadDrawer() {
       spec: {
         name: name.trim(),
         kind: kind === ResourceKind.VIRTUAL_MACHINE ? "vm" : "pod",
-        subnetId,
-        subnetName: selectedSubnet?.name ?? "",
-        ipAddress: staticIp.trim(),
-        targetNode,
+        node_name: targetNode,
         vcpu: vcpuNum,
-        memoryMib,
-        imageRef: imageRef.trim(),
+        memory_mib: memoryMib,
+        image_ref: imageRef.trim(),
+        nics: [
+          {
+            nic_name: "eth0",
+            subnet_id: subnetId,
+            ip_address: staticIp.trim(),
+            vlan_id: selectedSubnet?.vlanId ?? 0,
+          },
+        ],
       },
     });
   };

@@ -9,6 +9,7 @@ import {
 } from "lucide-react";
 import { PluginSlot } from "../harness/PluginSlot";
 import { type CoreNav, useClusterStore } from "../store/clusterStore";
+import { shortRev } from "../utils/format";
 
 interface AppShellProps {
   children: ReactNode;
@@ -137,7 +138,7 @@ export function AppShell({ children, inspector }: AppShellProps) {
           >
             <span className={`h-1.5 w-1.5 rounded-full ${syncPill.dot}`} />
             <span>
-              {syncPill.label} · #{latestRevision}
+              {syncPill.label} · #{shortRev(latestRevision)}
             </span>
           </span>
 

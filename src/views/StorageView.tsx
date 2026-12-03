@@ -81,9 +81,9 @@ export function StorageView() {
       targetName: volName.trim() || "draft-volume",
       spec: {
         name: volName.trim(),
-        poolName: poolName || matchingPools[0]?.name || "longhorn-nvme",
-        sizeGib: Number.parseInt(sizeGib, 10) || 20,
-        accessMode: accessMode === VolumeAccessMode.RWX ? "RWX" : "RWO",
+        pool_name: poolName || matchingPools[0]?.name || "longhorn-nvme",
+        size_gib: Number.parseInt(sizeGib, 10) || 20,
+        access_mode: accessMode === VolumeAccessMode.RWX ? "RWX" : "RWO",
       },
     });
 

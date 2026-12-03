@@ -5,6 +5,12 @@ import { NodeRole, UpgradePhase } from "@ark/proto/ark/v1/node_pb";
 import { VolumeAccessMode, VolumeStatus } from "@ark/proto/ark/v1/storage_pb";
 import { WorkloadKind } from "@ark/proto/ark/v1/workload_pb";
 
+export function shortRev(id: string): string {
+  const trimmed = id.trim();
+  if (!trimmed) return "0000000";
+  return trimmed.slice(0, 7);
+}
+
 export function formatTimestamp(ts?: Timestamp): string {
   if (!ts) return "—";
   const millis = Number(ts.seconds) * 1000 + Math.floor(ts.nanos / 1_000_000);

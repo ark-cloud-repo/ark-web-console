@@ -346,7 +346,8 @@ async function setupControlPlaneMocks(page: Page, state: MockState) {
       const ops = (body.operations as Array<Record<string, unknown>>) ?? [];
       const firstOp = ops[0] ?? {};
       const spec = (firstOp.spec as Record<string, unknown>) ?? {};
-      const requestedIp = String(spec.ipAddress ?? "");
+      const nics = (spec.nics as Array<Record<string, unknown>> | undefined) ?? [];
+      const requestedIp = String(nics[0]?.ip_address ?? spec.ipAddress ?? "");
       const conflict = state.workloads.some((w) => {
         const wlSpec = w.spec as { nics?: Array<{ ipAddress?: string }> };
         return wlSpec?.nics?.[0]?.ipAddress === requestedIp && requestedIp !== "";
@@ -380,9 +381,10 @@ async function setupControlPlaneMocks(page: Page, state: MockState) {
       const ops = (body.operations as Array<Record<string, unknown>>) ?? [];
       const firstOp = ops[0] ?? {};
       const spec = (firstOp.spec as Record<string, unknown>) ?? {};
+      const nics = (spec.nics as Array<Record<string, unknown>> | undefined) ?? [];
       const name = String(spec.name ?? firstOp.targetName ?? "vm-new");
-      const ip = String(spec.ipAddress || "10.20.1.25");
-      const subnetId = String(spec.subnetId || "sub-prod");
+      const ip = String(nics[0]?.ip_address ?? spec.ipAddress ?? "10.20.1.25");
+      const subnetId = String(nics[0]?.subnet_id ?? spec.subnetId ?? "sub-prod");
       const newWorkload = {
         id: `wl-${name}`,
         tenantId: "prod-core",
@@ -390,11 +392,11 @@ async function setupControlPlaneMocks(page: Page, state: MockState) {
         kind: 1,
         status: 2,
         statusDetail: "Running",
-        nodeName: String(spec.targetNode || "ark-node-01"),
+        nodeName: String(spec.node_name ?? spec.targetNode ?? "ark-node-01"),
         spec: {
           vcpu: Number(spec.vcpu ?? 4),
-          memoryMib: String(spec.memoryMib ?? 8192),
-          imageRef: String(spec.imageRef ?? "registry.ark.internal/ubuntu-24.04:lts"),
+          memoryMib: String(spec.memory_mib ?? spec.memoryMib ?? 8192),
+          imageRef: String(spec.image_ref ?? spec.imageRef ?? "registry.ark.internal/ubuntu-24.04:lts"),
           gpuProfile: "",
           nics: [
             {

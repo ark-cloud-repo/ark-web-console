@@ -44,7 +44,7 @@ export function OnDemandConsole() {
       setWsState("connected");
       setLines((prev) => [
         ...prev,
-        `[connected] ${session.workloadName} (${session.wsPath})`,
+        `[connected] ${session.workloadName} (ws/console · ticket verified)`,
       ]);
     };
 

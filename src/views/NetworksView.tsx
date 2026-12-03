@@ -58,13 +58,13 @@ export function NetworksView() {
       tenantId: activeTenant,
       targetName: subnetName.trim() || "draft-subnet",
       spec: {
-        vpcId: selectedVpcId || vpcs[0]?.id || "vpc-prod",
+        vpc_id: selectedVpcId || vpcs[0]?.id || "vpc-prod",
         name: subnetName.trim(),
-        cidrBlock: cidrBlock.trim(),
-        gatewayIp: gatewayIp.trim(),
-        vlanId: Number.parseInt(vlanId, 10) || 10,
+        cidr_block: cidrBlock.trim(),
+        gateway_ip: gatewayIp.trim(),
+        vlan_id: Number.parseInt(vlanId, 10) || 10,
         mtu: 9000,
-        natOutgoing,
+        nat_outgoing: natOutgoing,
       },
     });
 

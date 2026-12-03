@@ -7,6 +7,7 @@ import {
   actionBadgeColors,
   activityStatusMeta,
   formatTimestamp,
+  shortRev,
 } from "../utils/format";
 
 export function AuditHistoryModal() {
@@ -162,8 +163,8 @@ export function AuditHistoryModal() {
                             isSelected ? "bg-[#1f1f23]" : "hover:bg-[#1f1f23]/60"
                           }`}
                         >
-                          <td className="mono-telemetry text-[#a78bfa]">
-                            #{ev.revisionId}
+                          <td className="mono-telemetry text-[#a78bfa]" title={ev.revisionId}>
+                            #{shortRev(ev.revisionId)}
                           </td>
                           <td className="mono-telemetry text-[#a1a1aa]">
                             {formatTimestamp(ev.occurredAt)}
@@ -224,8 +225,8 @@ export function AuditHistoryModal() {
               <>
                 <div className="flex items-start justify-between border-b border-[#27272a] pb-2">
                   <div>
-                    <div className="mono-telemetry text-[11px] text-[#a78bfa]">
-                      Revision #{selectedActivity.revisionId}
+                    <div className="mono-telemetry text-[11px] text-[#a78bfa]" title={selectedActivity.revisionId}>
+                      Revision #{shortRev(selectedActivity.revisionId)}
                     </div>
                     <div className="text-[13px] font-semibold text-[#fafafa]">
                       {selectedActivity.title}
@@ -329,8 +330,8 @@ export function AuditHistoryModal() {
                   {impact ? (
                     <div className="space-y-2 rounded-[4px] border border-[#27272a] bg-[#18181b] p-2.5 text-[11px]">
                       <div className="flex items-center justify-between">
-                        <span className="mono-telemetry text-[#a1a1aa]">
-                          Target Rev #{impact.targetRevisionId}
+                        <span className="mono-telemetry text-[#a1a1aa]" title={impact.targetRevisionId}>
+                          Target Rev #{shortRev(impact.targetRevisionId)}
                         </span>
                         <span
                           className="mono-telemetry"
