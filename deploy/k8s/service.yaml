@@ -1,0 +1,16 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: ark-web-console
+  namespace: ark-system
+  labels:
+    app: ark-web-console
+spec:
+  type: ClusterIP
+  selector:
+    app: ark-web-console
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+      protocol: TCP

@@ -8,7 +8,11 @@ import { StorageService } from "@ark/proto/ark/v1/storage_pb";
 import { TransactionService } from "@ark/proto/ark/v1/transaction_pb";
 import { WorkloadService } from "@ark/proto/ark/v1/workload_pb";
 
-export const apiBaseUrl = import.meta.env.VITE_API_BASE_URL ?? "http://localhost:8080";
+const rawBaseUrl = import.meta.env.VITE_API_BASE_URL;
+export const apiBaseUrl =
+  rawBaseUrl === ""
+    ? window.location.origin
+    : (rawBaseUrl ?? "http://localhost:8080");
 
 export const transport = createConnectTransport({
   baseUrl: apiBaseUrl,

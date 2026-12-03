@@ -1,0 +1,47 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ark-web-console
+  namespace: ark-system
+  labels:
+    app: ark-web-console
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: ark-web-console
+  template:
+    metadata:
+      labels:
+        app: ark-web-console
+    spec:
+      containers:
+        - name: web-console
+          image: ghcr.io/ark-cloud-os/ark-web-console:latest
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: ARK_CONTROL_PLANE_UPSTREAM
+              value: http://ark-control-plane.ark-system.svc.cluster.local:8080
+          ports:
+            - name: http
+              containerPort: 80
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /
+              port: http
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 250m
+              memory: 128Mi
