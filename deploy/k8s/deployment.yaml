@@ -17,7 +17,7 @@ spec:
     spec:
       containers:
         - name: web-console
-          image: ghcr.io/ark-cloud-os/ark-web-console:latest
+          image: ghcr.io/ark-cloud-repo/ark-web-console:latest
           imagePullPolicy: IfNotPresent
           env:
             - name: ARK_CONTROL_PLANE_UPSTREAM
