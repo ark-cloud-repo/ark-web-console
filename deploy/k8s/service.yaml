@@ -6,11 +6,12 @@ metadata:
   labels:
     app: ark-web-console
 spec:
-  type: ClusterIP
+  type: NodePort
   selector:
     app: ark-web-console
   ports:
     - name: http
       port: 80
       targetPort: http
+      nodePort: 30080
       protocol: TCP
