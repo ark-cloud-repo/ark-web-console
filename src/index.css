@@ -1,0 +1,145 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Inter", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+:root {
+  --bg-canvas: #09090b;
+  --bg-surface: #18181b;
+  --bg-elevated: #1f1f23;
+  --border-subtle: #27272a;
+  --border-strong: #3f3f46;
+  --text-primary: #fafafa;
+  --text-secondary: #a1a1aa;
+  --text-muted: #71717a;
+  --accent-primary: #8b5cf6;
+  --accent-hover: #a78bfa;
+  --status-running: #38bdf8;
+  --status-reconciling: #fbbf24;
+  --status-migrating: #e879f9;
+  --status-failed: #f43f5e;
+  color-scheme: dark;
+  accent-color: #8b5cf6;
+  scrollbar-color: #3f3f46 #09090b;
+}
+
+* {
+  box-shadow: none;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  background-color: #09090b;
+  color: #fafafa;
+  font-family: var(--font-sans);
+  letter-spacing: -0.01em;
+}
+
+.mono-telemetry {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+dialog:modal {
+  overscroll-behavior: contain;
+  background-color: #18181b;
+  color: #fafafa;
+  border: 1px solid #27272a;
+  border-radius: 4px;
+  box-shadow: none;
+  padding: 0;
+  margin: auto;
+  max-width: calc(100vw - 32px);
+  max-height: calc(100vh - 32px);
+}
+
+dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+  background-color: rgba(9, 9, 11, 0.78);
+}
+
+dialog:not([open]) {
+  display: none;
+}
+
+.table-region {
+  overflow: auto;
+  max-inline-size: 100%;
+  container-type: inline-size;
+  border: 1px solid #27272a;
+  border-radius: 4px;
+  background-color: #18181b;
+}
+
+.table-region:focus-visible {
+  outline: 1px solid #3f3f46;
+  outline-offset: 1px;
+}
+
+.ark-table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+}
+
+.ark-table thead {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 1;
+  background-color: #18181b;
+}
+
+.ark-table th {
+  border-bottom: 1px solid #27272a;
+  text-align: left;
+  font-size: 11px;
+  font-weight: 500;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: #a1a1aa;
+  padding: 6px 10px;
+  white-space: nowrap;
+}
+
+.ark-table td {
+  border-bottom: 1px solid #27272a;
+  padding: 0 10px;
+  height: 32px;
+  font-size: 12px;
+  white-space: nowrap;
+  vertical-align: middle;
+}
+
+.ark-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+:is(input, select, textarea):is(:user-invalid, .user-invalid-fallback),
+:is(input, select, textarea)[aria-invalid="true"] {
+  border-color: #f43f5e;
+}
+
+:is(input, select, textarea):focus-visible,
+button:focus-visible,
+a:focus-visible,
+[tabindex]:focus-visible {
+  outline: 1px solid #8b5cf6;
+  outline-offset: 1px;
+}
+
+.visually-hidden:where(:not(:focus-within, :active)) {
+  position: absolute !important;
+  clip-path: inset(50%) !important;
+  overflow: hidden !important;
+  width: 1px !important;
+  height: 1px !important;
+  margin: -1px !important;
+  padding: 0 !important;
+  border: 0 !important;
+  white-space: nowrap !important;
+}

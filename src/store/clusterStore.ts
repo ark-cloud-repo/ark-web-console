@@ -1,0 +1,344 @@
+import { create as createStore } from "zustand";
+import { ActivityStatus, type ActivityEvent } from "@ark/proto/ark/v1/activity_pb";
+import {
+  ActionType,
+  type MutationReceipt,
+  WatchEventType,
+  WorkloadStatus,
+} from "@ark/proto/ark/v1/common_pb";
+import type { Subnet, Vpc } from "@ark/proto/ark/v1/network_pb";
+import type { Node } from "@ark/proto/ark/v1/node_pb";
+import type { PluginManifest } from "@ark/proto/ark/v1/plugin_pb";
+import type { StoragePool, Volume, VolumeSnapshot } from "@ark/proto/ark/v1/storage_pb";
+import { type ConsoleKind, type Workload } from "@ark/proto/ark/v1/workload_pb";
+import {
+  activityClient,
+  networkClient,
+  nodeClient,
+  pluginClient,
+  storageClient,
+  workloadClient,
+} from "../api/client";
+
+export type CoreNav = "workloads" | "networks" | "storage" | "nodes";
+export type ActiveNav = CoreNav | `extension:${string}`;
+
+export type SelectedResource =
+  | { kind: "workload"; id: string }
+  | { kind: "subnet"; id: string }
+  | { kind: "volume"; id: string }
+  | { kind: "node"; name: string };
+
+export interface ConsoleSession {
+  workloadId: string;
+  workloadName: string;
+  kind: ConsoleKind;
+  wsPath: string;
+  ticket: string;
+  containerName: string;
+}
+
+export interface ClusterState {
+  tenants: string[];
+  activeTenant: string;
+  activeNav: ActiveNav;
+  workloads: Workload[];
+  vpcs: Vpc[];
+  subnets: Subnet[];
+  storagePools: StoragePool[];
+  volumes: Volume[];
+  snapshots: VolumeSnapshot[];
+  nodes: Node[];
+  singleNodeCluster: boolean;
+  activities: ActivityEvent[];
+  plugins: PluginManifest[];
+  latestRevision: string;
+  syncState: "synced" | "reconciling" | "degraded";
+  loading: boolean;
+  lastError: string | null;
+  selectedResource: SelectedResource | null;
+  consoleSession: ConsoleSession | null;
+  auditModalOpen: boolean;
+  quickJumperOpen: boolean;
+  upgradeTargetNode: string | null;
+  createWorkloadOpen: boolean;
+  createSubnetOpen: boolean;
+  createVolumeOpen: boolean;
+  setActiveTenant: (tenant: string) => void;
+  setActiveNav: (nav: ActiveNav) => void;
+  setSelectedResource: (res: SelectedResource | null) => void;
+  setConsoleSession: (session: ConsoleSession | null) => void;
+  setAuditModalOpen: (open: boolean) => void;
+  setQuickJumperOpen: (open: boolean) => void;
+  setUpgradeTargetNode: (nodeName: string | null) => void;
+  setCreateWorkloadOpen: (open: boolean) => void;
+  setCreateSubnetOpen: (open: boolean) => void;
+  setCreateVolumeOpen: (open: boolean) => void;
+  addSnapshot: (snapshot: VolumeSnapshot) => void;
+  applyMutationReceipt: (receipt?: MutationReceipt, activity?: ActivityEvent) => void;
+  refreshAll: () => Promise<void>;
+  startStreams: () => () => void;
+}
+
+function deriveSyncState(
+  workloads: Workload[],
+  activities: ActivityEvent[],
+  hadNetworkError: boolean
+): "synced" | "reconciling" | "degraded" {
+  if (hadNetworkError) return "degraded";
+  if (
+    workloads.some(
+      (w) =>
+        w.status === WorkloadStatus.DEGRADED || w.status === WorkloadStatus.REVERTING
+    )
+  ) {
+    return "degraded";
+  }
+  if (
+    workloads.some(
+      (w) =>
+        w.status === WorkloadStatus.RECONCILING ||
+        w.status === WorkloadStatus.PROVISIONING ||
+        w.status === WorkloadStatus.LIVE_MIGRATING
+    ) ||
+    activities.some((a) => a.status === ActivityStatus.RECONCILING)
+  ) {
+    return "reconciling";
+  }
+  return "synced";
+}
+
+function deriveLatestRevision(activities: ActivityEvent[], workloads: Workload[]): string {
+  const fromActivity = activities.find((a) => a.revisionId)?.revisionId;
+  if (fromActivity) return fromActivity;
+  const fromWorkload = workloads.find((w) => w.revision?.id)?.revision?.id;
+  return fromWorkload ?? "000000";
+}
+
+export const useClusterStore = createStore<ClusterState>((set, get) => ({
+  tenants: ["prod-core", "staging-edge", "default"],
+  activeTenant: "prod-core",
+  activeNav: "workloads",
+  workloads: [],
+  vpcs: [],
+  subnets: [],
+  storagePools: [],
+  volumes: [],
+  snapshots: [],
+  nodes: [],
+  singleNodeCluster: false,
+  activities: [],
+  plugins: [],
+  latestRevision: "000000",
+  syncState: "synced",
+  loading: false,
+  lastError: null,
+  selectedResource: null,
+  consoleSession: null,
+  auditModalOpen: false,
+  quickJumperOpen: false,
+  upgradeTargetNode: null,
+  createWorkloadOpen: false,
+  createSubnetOpen: false,
+  createVolumeOpen: false,
+
+  setActiveTenant: (tenant) => {
+    set({ activeTenant: tenant, selectedResource: null, consoleSession: null });
+    void get().refreshAll();
+  },
+
+  setActiveNav: (nav) => set({ activeNav: nav }),
+  setSelectedResource: (res) => set({ selectedResource: res }),
+  setConsoleSession: (session) => set({ consoleSession: session }),
+  setAuditModalOpen: (open) => set({ auditModalOpen: open }),
+  setQuickJumperOpen: (open) => set({ quickJumperOpen: open }),
+  setUpgradeTargetNode: (nodeName) => set({ upgradeTargetNode: nodeName }),
+  setCreateWorkloadOpen: (open) => set({ createWorkloadOpen: open }),
+  setCreateSubnetOpen: (open) => set({ createSubnetOpen: open }),
+  setCreateVolumeOpen: (open) => set({ createVolumeOpen: open }),
+
+  addSnapshot: (snapshot) =>
+    set((state) => ({
+      snapshots: [snapshot, ...state.snapshots],
+    })),
+
+  applyMutationReceipt: (receipt, activity) =>
+    set((state) => {
+      const nextActivities = activity
+        ? [activity, ...state.activities.filter((a) => a.id !== activity.id)]
+        : state.activities;
+      const nextRev = receipt?.revision?.id || activity?.revisionId || state.latestRevision;
+      return {
+        activities: nextActivities,
+        latestRevision: nextRev,
+        syncState: deriveSyncState(state.workloads, nextActivities, false),
+      };
+    }),
+
+  refreshAll: async () => {
+    const tenantId = get().activeTenant;
+    set({ loading: true });
+
+    const [
+      workloadsRes,
+      vpcsRes,
+      subnetsRes,
+      poolsRes,
+      volumesRes,
+      nodesRes,
+      activitiesRes,
+      pluginsRes,
+    ] = await Promise.allSettled([
+      workloadClient.listWorkloads({ tenantId, kindFilter: 0, query: "" }),
+      networkClient.listVpcs({ tenantId }),
+      networkClient.listSubnets({ tenantId, vpcId: "" }),
+      storageClient.listStoragePools({}),
+      storageClient.listVolumes({ tenantId }),
+      nodeClient.listNodes({}),
+      activityClient.listActivities({
+        tenantId,
+        query: "",
+        actionFilter: ActionType.UNSPECIFIED,
+        limit: 50,
+      }),
+      pluginClient.listPlugins({}),
+    ]);
+
+    const workloads =
+      workloadsRes.status === "fulfilled" ? workloadsRes.value.workloads : get().workloads;
+    const vpcs = vpcsRes.status === "fulfilled" ? vpcsRes.value.vpcs : get().vpcs;
+    const subnets =
+      subnetsRes.status === "fulfilled" ? subnetsRes.value.subnets : get().subnets;
+    const storagePools =
+      poolsRes.status === "fulfilled" ? poolsRes.value.pools : get().storagePools;
+    const volumes =
+      volumesRes.status === "fulfilled" ? volumesRes.value.volumes : get().volumes;
+    const nodes = nodesRes.status === "fulfilled" ? nodesRes.value.nodes : get().nodes;
+    const singleNodeCluster =
+      nodesRes.status === "fulfilled"
+        ? nodesRes.value.singleNodeCluster
+        : get().singleNodeCluster;
+    const activities =
+      activitiesRes.status === "fulfilled"
+        ? activitiesRes.value.events
+        : get().activities;
+    const plugins =
+      pluginsRes.status === "fulfilled" ? pluginsRes.value.plugins : get().plugins;
+
+    const results = [
+      workloadsRes,
+      vpcsRes,
+      subnetsRes,
+      poolsRes,
+      volumesRes,
+      nodesRes,
+      activitiesRes,
+      pluginsRes,
+    ];
+    const failed = results.filter((r) => r.status === "rejected");
+    const allFailed = failed.length === results.length;
+    const errorMsg =
+      failed.length > 0 && failed[0].status === "rejected"
+        ? failed[0].reason instanceof Error
+          ? failed[0].reason.message
+          : "Control plane unreachable"
+        : null;
+
+    set({
+      workloads,
+      vpcs,
+      subnets,
+      storagePools,
+      volumes,
+      nodes,
+      singleNodeCluster,
+      activities,
+      plugins,
+      latestRevision: deriveLatestRevision(activities, workloads),
+      syncState: deriveSyncState(workloads, activities, allFailed),
+      loading: false,
+      lastError: errorMsg,
+    });
+  },
+
+  startStreams: () => {
+    const controller = new AbortController();
+
+    const runWorkloadStream = async () => {
+      while (!controller.signal.aborted) {
+        const tenantId = get().activeTenant;
+        try {
+          for await (const msg of workloadClient.watchWorkloads(
+            { tenantId },
+            { signal: controller.signal }
+          )) {
+            if (controller.signal.aborted) break;
+            set((state) => {
+              let next = state.workloads;
+              if (msg.eventType === WatchEventType.SNAPSHOT && msg.workload) {
+                const exists = state.workloads.some((w) => w.id === msg.workload?.id);
+                next = exists
+                  ? state.workloads.map((w) =>
+                      w.id === msg.workload?.id ? msg.workload : w
+                    )
+                  : [...state.workloads, msg.workload];
+              } else if (msg.eventType === WatchEventType.UPSERT && msg.workload) {
+                const exists = state.workloads.some((w) => w.id === msg.workload?.id);
+                next = exists
+                  ? state.workloads.map((w) =>
+                      w.id === msg.workload?.id ? msg.workload : w
+                    )
+                  : [msg.workload, ...state.workloads];
+              } else if (msg.eventType === WatchEventType.DELETE && msg.deletedId) {
+                next = state.workloads.filter((w) => w.id !== msg.deletedId);
+              }
+              return {
+                workloads: next,
+                syncState: deriveSyncState(next, state.activities, false),
+              };
+            });
+          }
+        } catch {
+          if (controller.signal.aborted) break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 3000));
+      }
+    };
+
+    const runActivityStream = async () => {
+      while (!controller.signal.aborted) {
+        const tenantId = get().activeTenant;
+        try {
+          for await (const msg of activityClient.watchActivities(
+            { tenantId },
+            { signal: controller.signal }
+          )) {
+            if (controller.signal.aborted || !msg.event) break;
+            const event = msg.event;
+            set((state) => {
+              const exists = state.activities.some((a) => a.id === event.id);
+              const nextActivities = exists
+                ? state.activities.map((a) => (a.id === event.id ? event : a))
+                : [event, ...state.activities];
+              return {
+                activities: nextActivities,
+                latestRevision: event.revisionId || state.latestRevision,
+                syncState: deriveSyncState(state.workloads, nextActivities, false),
+              };
+            });
+          }
+        } catch {
+          if (controller.signal.aborted) break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 3000));
+      }
+    };
+
+    void runWorkloadStream();
+    void runActivityStream();
+
+    return () => {
+      controller.abort();
+    };
+  },
+}));
