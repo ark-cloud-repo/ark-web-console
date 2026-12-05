@@ -1,7 +1,12 @@
 import { useEffect, useId, useState, type FormEvent } from "react";
 import { Plus, Trash2, X } from "lucide-react";
-import { OperationAction, ResourceKind } from "@ark/proto/ark/v1/transaction_pb";
+import {
+  OperationAction,
+  ResourceKind,
+  TransactionMode,
+} from "@ark/proto/ark/v1/transaction_pb";
 import { networkClient } from "../api/client";
+import { PatchBayCanvas } from "../components/PatchBayCanvas";
 import { useClusterStore } from "../store/clusterStore";
 import {
   buildTransactionOperation,
@@ -20,10 +25,15 @@ export function NetworksView() {
   const refreshAll = useClusterStore((s) => s.refreshAll);
   const applyMutationReceipt = useClusterStore((s) => s.applyMutationReceipt);
 
+  const txMode = useTransactionStore((s) => s.mode);
+  const addToDraft = useTransactionStore((s) => s.addToDraft);
+  const setCartOpen = useTransactionStore((s) => s.setCartOpen);
   const validateOperations = useTransactionStore((s) => s.validateOperations);
   const commitTransaction = useTransactionStore((s) => s.commitTransaction);
   const validating = useTransactionStore((s) => s.validating);
   const committing = useTransactionStore((s) => s.committing);
+
+  const [networkTab, setNetworkTab] = useState<"tables" | "patchbay">("tables");
 
   const [selectedVpcId, setSelectedVpcId] = useState<string>("");
   const [subnetName, setSubnetName] = useState("");
@@ -104,10 +114,16 @@ export function NetworksView() {
       return;
     }
     try {
-      const res = await commitTransaction(
-        [buildSubnetOp()],
-        `Create subnet ${subnetName.trim()}`
-      );
+      const op = buildSubnetOp();
+      if (txMode === TransactionMode.STAGED) {
+        addToDraft(op);
+        setSubnetName("");
+        setValidationNote(null);
+        setCreateSubnetOpen(false);
+        setCartOpen(true);
+        return;
+      }
+      const res = await commitTransaction([op], `Create subnet ${subnetName.trim()}`);
       applyMutationReceipt(res.receipt, res.activity);
       await refreshAll();
       setSubnetName("");
@@ -137,11 +153,45 @@ export function NetworksView() {
 
   return (
     <div className="flex flex-col gap-4 p-4">
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-3">
           <h1 className="text-[13px] font-semibold uppercase tracking-wider text-[#fafafa]">
             Networks — Kube-OVN VPC & Subnets
           </h1>
+          <div
+            role="tablist"
+            aria-label="Networks View Mode"
+            className="inline-flex rounded-[4px] border border-[#27272a] bg-[#18181b] p-0.5"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={networkTab === "tables"}
+              data-testid="networks-tab-tables"
+              onClick={() => setNetworkTab("tables")}
+              className={`rounded-[4px] px-2.5 py-1 text-[11px] font-medium ${
+                networkTab === "tables"
+                  ? "bg-[#8b5cf6] text-[#fafafa]"
+                  : "text-[#a1a1aa] hover:text-[#fafafa]"
+              }`}
+            >
+              VPC & Subnets
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={networkTab === "patchbay"}
+              data-testid="networks-tab-patchbay"
+              onClick={() => setNetworkTab("patchbay")}
+              className={`rounded-[4px] px-2.5 py-1 text-[11px] font-medium ${
+                networkTab === "patchbay"
+                  ? "bg-[#8b5cf6] text-[#fafafa]"
+                  : "text-[#a1a1aa] hover:text-[#fafafa]"
+              }`}
+            >
+              Spatial Patch-Bay
+            </button>
+          </div>
         </div>
         <button
           type="button"
@@ -152,6 +202,11 @@ export function NetworksView() {
           <span>New Subnet</span>
         </button>
       </div>
+
+      {networkTab === "patchbay" ? <PatchBayCanvas /> : null}
+
+      {networkTab === "tables" ? (
+        <>
 
       {actionError ? (
         <div className="rounded-[4px] border border-[#f43f5e]/50 bg-[#f43f5e]/10 px-3 py-2 text-[12px] text-[#f43f5e]">
@@ -328,6 +383,8 @@ export function NetworksView() {
           </tbody>
         </table>
       </div>
+        </>
+      ) : null}
 
       {createSubnetOpen ? (
         <div
@@ -486,7 +543,11 @@ export function NetworksView() {
                 disabled={committing}
                 className="h-8 rounded-[4px] bg-[#8b5cf6] px-3.5 text-[12px] font-medium text-[#fafafa] hover:bg-[#a78bfa]"
               >
-                {committing ? "Committing..." : "Create Subnet"}
+                {txMode === TransactionMode.STAGED
+                  ? "Stage to Draft Cart"
+                  : committing
+                    ? "Committing..."
+                    : "Create Subnet"}
               </button>
             </div>
           </form>

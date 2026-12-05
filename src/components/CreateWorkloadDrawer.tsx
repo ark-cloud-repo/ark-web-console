@@ -1,6 +1,10 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { X } from "lucide-react";
-import { OperationAction, ResourceKind } from "@ark/proto/ark/v1/transaction_pb";
+import {
+  OperationAction,
+  ResourceKind,
+  TransactionMode,
+} from "@ark/proto/ark/v1/transaction_pb";
 import { useClusterStore } from "../store/clusterStore";
 import {
   buildTransactionOperation,
@@ -17,6 +21,9 @@ export function CreateWorkloadDrawer() {
   const refreshAll = useClusterStore((s) => s.refreshAll);
   const applyMutationReceipt = useClusterStore((s) => s.applyMutationReceipt);
 
+  const mode = useTransactionStore((s) => s.mode);
+  const addToDraft = useTransactionStore((s) => s.addToDraft);
+  const setCartOpen = useTransactionStore((s) => s.setCartOpen);
   const validateOperations = useTransactionStore((s) => s.validateOperations);
   const commitTransaction = useTransactionStore((s) => s.commitTransaction);
   const clearValidation = useTransactionStore((s) => s.clearValidation);
@@ -145,6 +152,14 @@ export function CreateWorkloadDrawer() {
 
     try {
       const op = buildOp();
+      if (mode === TransactionMode.STAGED) {
+        addToDraft(op);
+        setName("");
+        setStaticIp("");
+        setOpen(false);
+        setCartOpen(true);
+        return;
+      }
       const validation = await validateOperations([op]);
       const failedResult = validation.results.find((r) => !r.passed);
       if (!validation.valid || failedResult) {
@@ -184,7 +199,8 @@ export function CreateWorkloadDrawer() {
             New Workload
           </h2>
           <p className="mono-telemetry text-[11px] text-[#71717a]">
-            tenant: {activeTenant} · mode: IMMEDIATE
+            tenant: {activeTenant} · mode:{" "}
+            {mode === TransactionMode.STAGED ? "STAGED" : "IMMEDIATE"}
           </p>
         </div>
         <button
@@ -249,7 +265,7 @@ export function CreateWorkloadDrawer() {
               aria-label="Workload Name"
               aria-invalid="false"
               data-error="wl-name-error"
-              pattern="^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+              pattern="^[a-z0-9]([a-z0-9-]*[a-z0-9])?$"
               placeholder="vm-api-03"
               value={name}
               onChange={(e) => {
@@ -495,7 +511,11 @@ export function CreateWorkloadDrawer() {
             disabled={committing}
             className="h-8 rounded-[4px] bg-[#8b5cf6] px-3.5 text-[12px] font-medium text-[#fafafa] hover:bg-[#a78bfa] disabled:opacity-50"
           >
-            {committing ? "Committing..." : "Commit & Deploy"}
+            {mode === TransactionMode.STAGED
+              ? "Stage to Draft Cart"
+              : committing
+                ? "Committing..."
+                : "Commit & Deploy"}
           </button>
         </div>
       </form>
