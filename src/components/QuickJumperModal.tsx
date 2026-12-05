@@ -29,6 +29,8 @@ export function QuickJumperModal() {
   const plugins = useClusterStore((s) => s.plugins);
   const activeTenant = useClusterStore((s) => s.activeTenant);
   const stageGhostBlueprint = useTransactionStore((s) => s.stageGhostBlueprint);
+  const draftQueue = useTransactionStore((s) => s.draftQueue);
+  const activeGhostDraft = useTransactionStore((s) => s.activeGhostDraft);
 
   const dialogRef = useRef<HTMLDialogElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -40,6 +42,22 @@ export function QuickJumperModal() {
   const [compiling, setCompiling] = useState(false);
   const [compileError, setCompileError] = useState<string | null>(null);
   const [ghostResponse, setGhostResponse] = useState<CompileIntentResponse | null>(null);
+
+  const candidateGhostId = ghostResponse?.ghostPreview?.ghostDraftId?.trim() ?? "";
+  const conflictingGhostId = useMemo(() => {
+    if (!candidateGhostId) return null;
+    const activeId = activeGhostDraft?.ghostDraftId?.trim();
+    if (activeId && activeId !== candidateGhostId) {
+      return activeId;
+    }
+    for (const op of draftQueue) {
+      const opId = op.sourceGhostDraftId?.trim();
+      if (opId && opId !== candidateGhostId) {
+        return opId;
+      }
+    }
+    return null;
+  }, [activeGhostDraft, candidateGhostId, draftQueue]);
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -355,23 +373,68 @@ export function QuickJumperModal() {
                     </li>
                   ))}
                 </ul>
-                <button
-                  type="button"
-                  data-testid="jev-stage-btn"
-                  disabled={
-                    !ghostResponse.ghostPreview?.ghostDraftId ||
-                    !ghostResponse.validation?.valid ||
-                    ghostResponse.operations.length === 0
-                  }
-                  onClick={() => {
-                    if (stageGhostBlueprint(ghostResponse, activeTenant)) {
-                      setOpen(false);
+                {conflictingGhostId ? (
+                  <div className="mt-3 space-y-2">
+                    <div
+                      data-testid="jev-ghost-conflict-banner"
+                      className="rounded-[4px] border border-[#f59e0b]/50 bg-[#f59e0b]/10 px-2.5 py-2 text-[11px] text-[#f59e0b]"
+                    >
+                      Cart already holds Ghost draft <span className="mono-telemetry">{conflictingGhostId}</span>. Replacing removes only that prior Ghost draft while keeping ordinary staged ops.
+                    </div>
+                    <div className="flex gap-2">
+                      <button
+                        type="button"
+                        data-testid="jev-keep-cart-btn"
+                        onClick={() => {
+                          setGhostResponse(null);
+                          setOpen(false);
+                        }}
+                        className="flex h-8 flex-1 items-center justify-center rounded-[4px] border border-[#27272a] bg-[#09090b] px-3 text-[12px] text-[#fafafa] hover:border-[#3f3f46]"
+                      >
+                        Keep Current Cart
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="jev-replace-ghost-btn"
+                        disabled={
+                          !ghostResponse.ghostPreview?.ghostDraftId ||
+                          !ghostResponse.validation?.valid ||
+                          ghostResponse.operations.length === 0
+                        }
+                        onClick={() => {
+                          if (
+                            stageGhostBlueprint(ghostResponse, activeTenant, {
+                              replaceExistingGhost: true,
+                            })
+                          ) {
+                            setOpen(false);
+                          }
+                        }}
+                        className="flex h-8 flex-1 items-center justify-center rounded-[4px] bg-[#8b5cf6] px-3 text-[12px] font-medium text-[#fafafa] hover:bg-[#a78bfa] disabled:opacity-40"
+                      >
+                        Replace Existing Ghost Draft
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    data-testid="jev-stage-btn"
+                    disabled={
+                      !ghostResponse.ghostPreview?.ghostDraftId ||
+                      !ghostResponse.validation?.valid ||
+                      ghostResponse.operations.length === 0
                     }
-                  }}
-                  className="mt-3 flex h-8 w-full items-center justify-center gap-1.5 rounded-[4px] bg-[#8b5cf6] px-3 text-[12px] font-medium text-[#fafafa] hover:bg-[#a78bfa] disabled:opacity-40"
-                >
-                  Stage Ghost Blueprint to Draft Cart
-                </button>
+                    onClick={() => {
+                      if (stageGhostBlueprint(ghostResponse, activeTenant)) {
+                        setOpen(false);
+                      }
+                    }}
+                    className="mt-3 flex h-8 w-full items-center justify-center gap-1.5 rounded-[4px] bg-[#8b5cf6] px-3 text-[12px] font-medium text-[#fafafa] hover:bg-[#a78bfa] disabled:opacity-40"
+                  >
+                    Stage Ghost Blueprint to Draft Cart
+                  </button>
+                )}
               </div>
             ) : (
               <div className="px-1 py-4 text-center text-[11px] text-[#71717a]">

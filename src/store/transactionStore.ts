@@ -55,7 +55,12 @@ export interface TransactionState {
   removeFromDraft: (operationId: string) => void;
   clearDraft: () => void;
   clearValidation: () => void;
-  stageGhostBlueprint: (resp: CompileIntentResponse, tenantId?: string) => boolean;
+  stageGhostBlueprint: (
+    resp: CompileIntentResponse,
+    tenantId?: string,
+    opts?: { replaceExistingGhost?: boolean }
+  ) => boolean;
+  getConflictingGhostDraftId: (nextGhostId: string) => string | null;
   setGhostConfirmed: (confirmed: boolean) => void;
   clearGhostDraft: () => void;
   validateSingleOperation: (
@@ -195,7 +200,30 @@ export const useTransactionStore = createStore<TransactionState>((set, get) => (
       lastError: null,
     }),
 
-  stageGhostBlueprint: (resp, tenantId = "") => {
+  getConflictingGhostDraftId: (nextGhostId) => {
+    const trimmed = nextGhostId.trim();
+    if (!trimmed) return null;
+    const state = get();
+    const existingIds = new Set<string>();
+    const activeId = state.activeGhostDraft?.ghostDraftId?.trim();
+    if (activeId) {
+      existingIds.add(activeId);
+    }
+    for (const op of state.draftQueue) {
+      const id = op.sourceGhostDraftId?.trim();
+      if (id) {
+        existingIds.add(id);
+      }
+    }
+    for (const id of existingIds) {
+      if (id !== trimmed) {
+        return id;
+      }
+    }
+    return null;
+  },
+
+  stageGhostBlueprint: (resp, tenantId = "", opts) => {
     const ghostId = resp.ghostPreview?.ghostDraftId?.trim() ?? "";
     if (!ghostId || resp.operations.length === 0 || !resp.validation?.valid) {
       set({
@@ -207,7 +235,18 @@ export const useTransactionStore = createStore<TransactionState>((set, get) => (
     }
 
     const state = get();
-    const existingIds = new Set(state.draftQueue.map((op) => op.operationId));
+    const conflictingId = get().getConflictingGhostDraftId(ghostId);
+    if (conflictingId && !opts?.replaceExistingGhost) {
+      set({
+        lastError: `Draft cart already contains Ghost blueprint ${conflictingId}; replace it or keep current cart before staging ${ghostId}.`,
+      });
+      return false;
+    }
+
+    const baseQueue = opts?.replaceExistingGhost
+      ? state.draftQueue.filter((op) => !op.sourceGhostDraftId?.trim())
+      : state.draftQueue;
+    const existingIds = new Set(baseQueue.map((op) => op.operationId));
     const stampedOps = resp.operations.map((op) => {
       let nextId = op.operationId || crypto.randomUUID();
       if (existingIds.has(nextId)) {
@@ -217,12 +256,12 @@ export const useTransactionStore = createStore<TransactionState>((set, get) => (
       return create(TransactionOperationSchema, {
         ...op,
         operationId: nextId,
-        sourceGhostDraftId: op.sourceGhostDraftId || ghostId,
+        sourceGhostDraftId: ghostId,
       });
     });
 
-    const hadExisting = state.draftQueue.length > 0;
-    const mergedQueue = [...state.draftQueue, ...stampedOps];
+    const hadExisting = baseQueue.length > 0;
+    const mergedQueue = [...baseQueue, ...stampedOps];
     const nextVersion = state.cartVersion + 1;
     const initialHead =
       resp.ghostPreview?.headRevisionId || resp.validation?.headRevisionId || "";
@@ -325,6 +364,7 @@ export const useTransactionStore = createStore<TransactionState>((set, get) => (
   commitTransaction: async (ops, comment = "", opts) => {
     set({ committing: true, lastError: null });
     const state = get();
+    const submittedIds = new Set(ops.map((op) => op.operationId));
     const reqMode = opts?.mode ?? state.mode;
     const expectedHead =
       opts?.expectedHeadRevisionId ??
@@ -341,15 +381,47 @@ export const useTransactionStore = createStore<TransactionState>((set, get) => (
         ghostConfirmed,
       });
       if (opts?.fromDraftQueue) {
-        set({
-          committing: false,
-          draftQueue: [],
-          draftComment: "",
-          executionOrderIds: [],
-          expectedHeadRevisionId: "",
-          activeGhostDraft: null,
-          lastValidation: null,
-          cartOpen: false,
+        set((cur) => {
+          const remaining = cur.draftQueue.filter((op) => !submittedIds.has(op.operationId));
+          if (remaining.length === 0) {
+            return {
+              committing: false,
+              draftQueue: [],
+              draftComment: "",
+              cartVersion: cur.cartVersion + 1,
+              validatedCartVersion: null,
+              validatedTenantId: "",
+              executionOrderIds: [],
+              expectedHeadRevisionId: "",
+              activeGhostDraft: null,
+              lastValidation: null,
+              cartOpen: false,
+            };
+          }
+          const activeId = cur.activeGhostDraft?.ghostDraftId?.trim() ?? "";
+          const keepsGhost =
+            Boolean(activeId) &&
+            remaining.some((op) => op.sourceGhostDraftId?.trim() === activeId);
+          return {
+            committing: false,
+            draftQueue: remaining,
+            cartVersion: cur.cartVersion + 1,
+            validatedCartVersion: null,
+            validatedTenantId: "",
+            executionOrderIds: [],
+            expectedHeadRevisionId: "",
+            lastValidation: null,
+            activeGhostDraft:
+              keepsGhost && cur.activeGhostDraft
+                ? {
+                    ...cur.activeGhostDraft,
+                    headRevisionId: "",
+                    ghostConfirmed: false,
+                    needsRevalidation: true,
+                  }
+                : null,
+            cartOpen: true,
+          };
         });
       } else {
         set({ committing: false });

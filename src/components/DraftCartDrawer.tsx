@@ -256,8 +256,9 @@ export function DraftCartDrawer() {
                     <button
                       type="button"
                       aria-label={`Remove ${op.targetName} from draft`}
+                      disabled={committing}
                       onClick={() => removeFromDraft(op.operationId)}
-                      className="rounded-[4px] border border-[#27272a] bg-[#18181b] p-1 text-[#a1a1aa] hover:border-[#f43f5e]/50 hover:text-[#f43f5e]"
+                      className="rounded-[4px] border border-[#27272a] bg-[#18181b] p-1 text-[#a1a1aa] hover:border-[#f43f5e]/50 hover:text-[#f43f5e] disabled:opacity-40"
                     >
                       <Trash2 className="h-3 w-3" />
                     </button>

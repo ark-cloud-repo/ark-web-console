@@ -33,6 +33,7 @@ interface Phase5MockState {
   lastValidatePayload: Record<string, unknown> | null;
   lastRewirePayload: Record<string, unknown> | null;
   delayRev002Ms: number;
+  delayNextCommitMs: number;
   failNextStagedRewire: boolean;
   nodes: Array<Record<string, unknown>>;
   rewired: boolean;
@@ -46,6 +47,7 @@ function createPhase5State(): Phase5MockState {
     lastValidatePayload: null,
     lastRewirePayload: null,
     delayRev002Ms: 0,
+    delayNextCommitMs: 0,
     failNextStagedRewire: false,
     rewired: false,
     restored: false,
@@ -584,7 +586,12 @@ async function mountPhase5Mocks(browser: Browser, state: Phase5MockState) {
 
     if (url.endsWith("IntentService/CompileIntent")) {
       const prompt = String(body.prompt ?? "app-01");
-      const target = prompt.includes("app-01") ? "app-01" : "jev-vm-01";
+      const isSecondDraft = prompt.includes("app-02");
+      const target = isSecondDraft ? "app-02" : prompt.includes("app-01") ? "app-01" : "jev-vm-01";
+      const ghostId = isSecondDraft ? "ghost-e2e-002" : "ghost-e2e-001";
+      const opId = isSecondDraft ? "op-jev-2" : "op-jev-1";
+      const staticIP = isSecondDraft ? "10.20.1.78" : "10.20.1.77";
+      const digest = isSecondDraft ? "sha256:e2edigest002" : "sha256:e2edigest001";
       await ok({
         mode: 2,
         comment: `Jev plan for ${target}`,
@@ -593,18 +600,18 @@ async function mountPhase5Mocks(browser: Browser, state: Phase5MockState) {
         fallbackReason: "",
         operations: [
           {
-            operationId: "op-jev-1",
+            operationId: opId,
             action: 1,
             kind: 1,
             tenantId: "prod-core",
             targetName: target,
-            sourceGhostDraftId: "ghost-e2e-001",
+            sourceGhostDraftId: ghostId,
             spec: {
               name: target,
               vcpu: 4,
               memory_mib: 8192,
               image_ref: "registry.ark.internal/ubuntu-24.04:lts",
-              nics: [{ nic_name: "eth0", subnet_id: "sub-prod", ip_address: "10.20.1.77" }],
+              nics: [{ nic_name: "eth0", subnet_id: "sub-prod", ip_address: staticIP }],
             },
           },
         ],
@@ -615,20 +622,20 @@ async function mountPhase5Mocks(browser: Browser, state: Phase5MockState) {
           decisionSummary: `Gemini planned ${target} (4 vCPU, 8 GiB) on subnet-prod`,
           reasoningTags: ["gemini-decision"],
           resourceDiffs: [],
-          ghostDraftId: "ghost-e2e-001",
-          operationsDigest: "sha256:e2edigest001",
+          ghostDraftId: ghostId,
+          operationsDigest: digest,
           headRevisionId: state.headRev,
         },
         validation: {
           valid: true,
           timing: { preflightUs: 190, dryRunMs: 8, reconcileMs: 0 },
           results: [
-            { operationId: "op-jev-1", passed: true, stage: "DRY_RUN", field: "", errorCode: "", errorMessage: "" },
+            { operationId: opId, passed: true, stage: "DRY_RUN", field: "", errorCode: "", errorMessage: "" },
           ],
-          executionOrderIds: ["op-jev-1"],
+          executionOrderIds: [opId],
           headRevisionId: state.headRev,
-          operationsDigest: "sha256:e2edigest001",
-          ghostDraftId: "ghost-e2e-001",
+          operationsDigest: digest,
+          ghostDraftId: ghostId,
         },
       });
       return;
@@ -659,6 +666,11 @@ async function mountPhase5Mocks(browser: Browser, state: Phase5MockState) {
     }
 
     if (url.endsWith("TransactionService/CommitTransaction")) {
+      if (state.delayNextCommitMs > 0) {
+        const delayMs = state.delayNextCommitMs;
+        state.delayNextCommitMs = 0;
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
       state.lastCommitPayload = body;
       const ops = (body.operations as Array<Record<string, unknown>>) ?? [];
       for (const op of ops) {
@@ -929,5 +941,83 @@ describe("Ark Phase 5 UX Console", () => {
     await screen.getByTestId("patchbay-rewire-btn").tap();
     await expect(screen.getByTestId("patchbay-rewire-feedback")).toContainText("IP_CONFLICT");
     await expect(screen.getByTestId("draft-cart-drawer")).toHaveCount(0);
+  });
+
+  test("prevents mixing two Ghost drafts and keeps ordinary ops when replacing", async ({ screen }) => {
+    await screen.getByTestId("tx-mode-toggle").tap();
+    await screen.getByRole("button", "New Workload").tap();
+    await screen.getByLabel("Workload Name").fill("vm-normal-keep");
+    await screen.getByLabel("Static IP").fill("10.20.1.51");
+    await screen.getByRole("button", "Stage to Draft Cart").tap();
+    await screen.getByTestId("draft-op-vm-normal-keep").waitFor();
+
+    await screen.getByRole("button", "Close Draft Cart").tap();
+    await screen.getByRole("button", "Open Quick Jumper").tap();
+    await screen.getByTestId("cmdk-mode-jev").tap();
+    await screen.getByTestId("jev-prompt-input").fill("Create 4 vCPU VM app-01 in subnet sub-prod");
+    await screen.getByTestId("jev-compile-btn").tap();
+    await screen.getByTestId("jev-ghost-preview").waitFor();
+    await screen.getByTestId("jev-stage-btn").tap();
+    await screen.getByTestId("draft-op-app-01").waitFor();
+
+    await screen.getByRole("button", "Close Draft Cart").tap();
+    await screen.getByRole("button", "Open Quick Jumper").tap();
+    await screen.getByTestId("cmdk-mode-jev").tap();
+    await screen.getByTestId("jev-prompt-input").fill("Create 4 vCPU VM app-02 in subnet sub-prod");
+    await screen.getByTestId("jev-compile-btn").tap();
+    await screen.getByTestId("jev-ghost-conflict-banner").waitFor();
+    await screen.getByTestId("jev-keep-cart-btn").tap();
+
+    await screen.getByTestId("draft-cart-trigger").tap();
+    await expect(screen.getByTestId("draft-op-vm-normal-keep")).toBeVisible();
+    await expect(screen.getByTestId("draft-op-app-01")).toBeVisible();
+    await expect(screen.getByTestId("draft-op-app-02")).toHaveCount(0);
+
+    await screen.getByRole("button", "Close Draft Cart").tap();
+    await screen.getByRole("button", "Open Quick Jumper").tap();
+    await screen.getByTestId("cmdk-mode-jev").tap();
+    await screen.getByTestId("jev-prompt-input").fill("Create 4 vCPU VM app-02 in subnet sub-prod");
+    await screen.getByTestId("jev-compile-btn").tap();
+    await screen.getByTestId("jev-ghost-conflict-banner").waitFor();
+    await screen.getByTestId("jev-replace-ghost-btn").tap();
+
+    await expect(screen.getByTestId("draft-op-vm-normal-keep")).toBeVisible();
+    await expect(screen.getByTestId("draft-op-app-02")).toBeVisible();
+    await expect(screen.getByTestId("draft-op-app-01")).toHaveCount(0);
+
+    await screen.getByTestId("draft-validate-btn").tap();
+    await screen.getByTestId("draft-validation-status").waitFor();
+    await expect(state.lastValidatePayload?.ghostDraftId).toBe("ghost-e2e-002");
+    const sentOps = (state.lastValidatePayload?.operations as Array<Record<string, unknown>>) ?? [];
+    await expect(sentOps.some((o) => o.sourceGhostDraftId === "ghost-e2e-001")).toBe(false);
+    await expect(sentOps.filter((o) => o.sourceGhostDraftId === "ghost-e2e-002")).toHaveLength(1);
+    await expect(sentOps).toHaveLength(2);
+  });
+
+  test("preserves ops queued while a batch commit is in flight", async ({ screen }) => {
+    await screen.getByTestId("tx-mode-toggle").tap();
+    await screen.getByRole("button", "New Workload").tap();
+    await screen.getByLabel("Workload Name").fill("vm-first-batch");
+    await screen.getByLabel("Static IP").fill("10.20.1.61");
+    await screen.getByRole("button", "Stage to Draft Cart").tap();
+    await screen.getByTestId("draft-op-vm-first-batch").waitFor();
+
+    await screen.getByTestId("draft-validate-btn").tap();
+    await screen.getByTestId("draft-validation-status").waitFor();
+
+    state.delayNextCommitMs = 600;
+    await screen.getByTestId("draft-commit-btn").tap();
+
+    await screen.getByRole("button", "Close Draft Cart").tap();
+    await screen.getByRole("button", "New Workload").tap();
+    await screen.getByLabel("Workload Name").fill("vm-queued-inflight");
+    await screen.getByLabel("Static IP").fill("10.20.1.62");
+    await screen.getByRole("button", "Stage to Draft Cart").tap();
+
+    await new Promise((resolve) => setTimeout(resolve, 750));
+    await expect(screen.getByTestId("draft-cart-drawer")).toBeVisible();
+    await expect(screen.getByTestId("draft-op-vm-queued-inflight")).toBeVisible();
+    await expect(screen.getByTestId("draft-op-vm-first-batch")).toHaveCount(0);
+    await expect(screen.getByTestId("draft-commit-btn")).toBeDisabled();
   });
 });
