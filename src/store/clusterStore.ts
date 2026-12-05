@@ -78,7 +78,7 @@ export interface ClusterState {
   setCreateVolumeOpen: (open: boolean) => void;
   setAuthRequired: (required: boolean) => void;
   addSnapshot: (snapshot: VolumeSnapshot) => void;
-  applyMutationReceipt: (receipt?: MutationReceipt, activity?: ActivityEvent) => void;
+  applyMutationReceipt: (receipt?: MutationReceipt, activity?: ActivityEvent, expectedTenant?: string) => void;
   refreshAll: () => Promise<void>;
   startStreams: () => () => void;
 }
@@ -182,8 +182,14 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
       snapshots: [snapshot, ...state.snapshots],
     })),
 
-  applyMutationReceipt: (receipt, activity) =>
+  applyMutationReceipt: (receipt, activity, expectedTenant) =>
     set((state) => {
+      if (
+        (expectedTenant && state.activeTenant !== expectedTenant) ||
+        (activity?.tenantId && activity.tenantId !== state.activeTenant)
+      ) {
+        return state;
+      }
       const nextActivities = activity
         ? [activity, ...state.activities.filter((a) => a.id !== activity.id)]
         : state.activities;
@@ -303,6 +309,7 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
           )) {
             if (controller.signal.aborted || get().activeTenant !== tenantId) break;
             set((state) => {
+              if (state.activeTenant !== tenantId) return state;
               let next = state.workloads;
               if (msg.eventType === WatchEventType.SNAPSHOT && msg.workload) {
                 const exists = state.workloads.some((w) => w.id === msg.workload?.id);
@@ -349,6 +356,7 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
             if (controller.signal.aborted || get().activeTenant !== tenantId || !msg.event) break;
             const event = msg.event;
             set((state) => {
+              if (state.activeTenant !== tenantId) return state;
               const exists = state.activities.some((a) => a.id === event.id);
               const nextActivities = exists
                 ? state.activities.map((a) => (a.id === event.id ? event : a))

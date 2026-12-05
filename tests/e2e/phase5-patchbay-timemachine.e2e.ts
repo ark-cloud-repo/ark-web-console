@@ -38,6 +38,8 @@ interface PatchBayTimeMachineMockState {
   delayRev002Ms: number;
   delayGetTopologyMsByTenant: Record<string, number>;
   delayRewireMsByTenant: Record<string, number>;
+  delayRefreshMsByTenant: Record<string, number>;
+  delayExecuteRestoreMsByTenant: Record<string, number>;
   simulateCherryPickUnimplemented: boolean;
   nodes: Array<Record<string, unknown>>;
   restored: boolean;
@@ -51,6 +53,8 @@ function createMockState(): PatchBayTimeMachineMockState {
     delayRev002Ms: 0,
     delayGetTopologyMsByTenant: {},
     delayRewireMsByTenant: {},
+    delayRefreshMsByTenant: {},
+    delayExecuteRestoreMsByTenant: {},
     simulateCherryPickUnimplemented: false,
     restored: false,
     stagingWorkloads: [
@@ -424,6 +428,10 @@ async function mountMocks(browser: Browser, state: PatchBayTimeMachineMockState)
     };
 
     if (url.endsWith("WorkloadService/ListWorkloads")) {
+      const delayMs = state.delayRefreshMsByTenant[reqTenant] ?? 0;
+      if (delayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
       await ok({ workloads: workloadsForTenant(reqTenant) });
       return;
     }
@@ -448,6 +456,10 @@ async function mountMocks(browser: Browser, state: PatchBayTimeMachineMockState)
       return;
     }
     if (url.endsWith("ActivityService/ListActivities")) {
+      const delayMs = state.delayRefreshMsByTenant[reqTenant] ?? 0;
+      if (delayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
       await ok({ events: activitiesForTenant(reqTenant) });
       return;
     }
@@ -613,6 +625,10 @@ async function mountMocks(browser: Browser, state: PatchBayTimeMachineMockState)
       return;
     }
     if (url.endsWith("TimeMachineService/ExecuteCherryPickRestore")) {
+      const delayMs = state.delayExecuteRestoreMsByTenant[reqTenant] ?? 0;
+      if (delayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
       state.restored = true;
       state.headRev = "rev-004";
       const target = state.workloads.find((w) => w.name === "vm-db-primary-01");
@@ -780,6 +796,34 @@ describe("Ark Patch-Bay & Time-Machine UI", () => {
 
     await expect(screen.getByTestId("cherrypick-sim-vm-db-primary-01")).toBeDisabled();
     await expect(screen.getByTestId("cherrypick-exec-btn")).toHaveCount(0);
+  });
+
+  test("ignores delayed Time-Machine restore receipt after closing modal and switching tenant", async ({ screen }) => {
+    await screen.getByRole("button", "Audit History").tap();
+    await screen.getByTestId("audit-tab-timemachine").tap();
+    const slider = screen.getByTestId("timemachine-slider");
+    await slider.fill("0");
+    await screen.getByTestId("cherrypick-sim-vm-db-primary-01").waitFor();
+
+    await screen.getByTestId("cherrypick-sim-vm-db-primary-01").tap();
+    await screen.getByTestId("cherrypick-impact-panel").waitFor();
+
+    state.delayExecuteRestoreMsByTenant["prod-core"] = 450;
+    state.delayRefreshMsByTenant["staging-edge"] = 1400;
+
+    await screen.getByTestId("cherrypick-exec-btn").tap();
+    await screen.getByLabel("Close Audit History").tap();
+    await screen.getByLabel("Active Tenant").selectOption({ value: "staging-edge" });
+
+    await new Promise((resolve) => setTimeout(resolve, 750));
+    await expect(screen.getByTestId("sync-status-pill")).not.toContainText("rev-004");
+
+    await new Promise((resolve) => setTimeout(resolve, 900));
+    await expect(screen.getByTestId("sync-status-pill")).not.toContainText("rev-004");
+    await expect(screen.getByTestId("sync-status-pill")).toContainText("rev-st");
+
+    await screen.getByRole("button", "Audit History").tap();
+    await expect(screen.getByRole("dialog")).not.toContainText("rev-004");
   });
 
   test("enforces Zero-Green Electric Violet palette with zero green styles", async ({ browser, screen }) => {

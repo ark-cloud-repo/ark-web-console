@@ -499,7 +499,7 @@ export function PatchBayCanvas() {
         { signal: controller.signal }
       );
       if (isStale()) return;
-      applyMutationReceipt(res.receipt);
+      applyMutationReceipt(res.receipt, undefined, reqTenant);
       const updatedTopo = await networkClient.getTopology(
         {
           tenantId: reqTenant,
