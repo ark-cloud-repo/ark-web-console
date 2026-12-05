@@ -29,8 +29,16 @@ interface PatchBayTimeMachineMockState {
   vpcs: Array<Record<string, unknown>>;
   subnets: Array<Record<string, unknown>>;
   activities: Array<Record<string, unknown>>;
+  stagingWorkloads: Array<Record<string, unknown>>;
+  stagingVpcs: Array<Record<string, unknown>>;
+  stagingSubnets: Array<Record<string, unknown>>;
+  stagingActivities: Array<Record<string, unknown>>;
   lastRewirePayload: Record<string, unknown> | null;
+  rewireCalls: Array<Record<string, unknown>>;
   delayRev002Ms: number;
+  delayGetTopologyMsByTenant: Record<string, number>;
+  delayRewireMsByTenant: Record<string, number>;
+  simulateCherryPickUnimplemented: boolean;
   nodes: Array<Record<string, unknown>>;
   restored: boolean;
 }
@@ -39,8 +47,91 @@ function createMockState(): PatchBayTimeMachineMockState {
   return {
     headRev: "rev-002",
     lastRewirePayload: null,
+    rewireCalls: [],
     delayRev002Ms: 0,
+    delayGetTopologyMsByTenant: {},
+    delayRewireMsByTenant: {},
+    simulateCherryPickUnimplemented: false,
     restored: false,
+    stagingWorkloads: [
+      {
+        id: "wl-stage-01",
+        tenantId: "staging-edge",
+        name: "vm-staging-01",
+        kind: 1,
+        status: 2,
+        statusDetail: "Running",
+        nodeName: "ark-node-01",
+        spec: {
+          vcpu: 2,
+          memoryMib: "2048",
+          imageRef: "registry.ark.internal/ubuntu-24.04:lts",
+          gpuProfile: "",
+          nics: [
+            {
+              nicName: "eth0",
+              subnetId: "sub-stage-a",
+              ipAddress: "10.30.1.10",
+              macAddress: "52:54:00:c1:1a:01",
+              floatingIp: "",
+              vlanId: 31,
+            },
+          ],
+          volumes: [],
+          labels: {},
+        },
+        telemetry: {
+          cpuPercent: 12.0,
+          memoryUsedMib: "1024",
+          diskIops: "900",
+          netRxBps: "120000",
+          netTxBps: "80000",
+        },
+        revision: { id: "rev-stage-01", committedAt: "2026-12-05T09:05:00Z" },
+        relations: { vpcId: "vpc-stage", subnetId: "sub-stage-a", nodeId: "ark-node-01", volumeIds: [] },
+      },
+    ],
+    stagingVpcs: [
+      {
+        id: "vpc-stage",
+        tenantId: "staging-edge",
+        name: "vpc-stage",
+        cidrBlock: "10.30.0.0/16",
+        routerName: "lr-vpc-stage",
+        synced: true,
+      },
+    ],
+    stagingSubnets: [
+      {
+        id: "sub-stage-a",
+        tenantId: "staging-edge",
+        vpcId: "vpc-stage",
+        name: "sub-stage-a",
+        cidrBlock: "10.30.1.0/24",
+        gatewayIp: "10.30.1.1",
+        vlanId: 31,
+        mtu: 9000,
+        natOutgoing: false,
+        allocatedIps: 1,
+        totalIps: 253,
+        synced: true,
+      },
+      {
+        id: "sub-stage-b",
+        tenantId: "staging-edge",
+        vpcId: "vpc-stage",
+        name: "sub-stage-b",
+        cidrBlock: "10.30.2.0/24",
+        gatewayIp: "10.30.2.1",
+        vlanId: 32,
+        mtu: 9000,
+        natOutgoing: true,
+        allocatedIps: 0,
+        totalIps: 253,
+        synced: true,
+      },
+    ],
+    stagingActivities: [],
     workloads: [
       {
         id: "wl-vm-db-01",
@@ -245,9 +336,13 @@ async function mountMocks(browser: Browser, state: PatchBayTimeMachineMockState)
       return;
     }
     const url = route.request.url;
+    const rawPost = route.request.postData ?? "";
     let body: Record<string, unknown> = {};
     try {
-      body = JSON.parse(route.request.postData ?? "{}") as Record<string, unknown>;
+      const start = rawPost.indexOf("{");
+      const end = rawPost.lastIndexOf("}");
+      const jsonText = start >= 0 && end >= start ? rawPost.slice(start, end + 1) : "{}";
+      body = JSON.parse(jsonText) as Record<string, unknown>;
     } catch {
       body = {};
     }
@@ -261,66 +356,83 @@ async function mountMocks(browser: Browser, state: PatchBayTimeMachineMockState)
       });
     };
 
-    const currentTopology = () => ({
-      nodes: [
-        {
-          id: "vpc-prod",
-          kind: "vpc",
-          label: "vpc-prod",
-          primaryAddr: "10.20.0.0/16",
-          secondaryAddr: "",
-          status: "synced",
-          metadata: {},
-        },
-        ...state.subnets.map((s) => ({
-          id: String(s.id),
-          kind: "subnet",
-          label: String(s.name),
-          primaryAddr: String(s.cidrBlock),
-          secondaryAddr: `vlan-${s.vlanId}`,
-          status: "synced",
-          metadata: {},
-          relations: { vpcId: String(s.vpcId), subnetId: String(s.id) },
-        })),
-        ...state.workloads.map((w) => {
-          const spec = w.spec as { nics?: Array<{ subnetId?: string; ipAddress?: string }> };
+    const reqTenant = String(body.tenantId ?? "prod-core") || "prod-core";
+    const workloadsForTenant = (tenant: string) =>
+      tenant === "staging-edge" ? state.stagingWorkloads : state.workloads;
+    const vpcsForTenant = (tenant: string) =>
+      tenant === "staging-edge" ? state.stagingVpcs : state.vpcs;
+    const subnetsForTenant = (tenant: string) =>
+      tenant === "staging-edge" ? state.stagingSubnets : state.subnets;
+    const activitiesForTenant = (tenant: string) =>
+      tenant === "staging-edge" ? state.stagingActivities : state.activities;
+
+    const currentTopology = (tenant: string) => {
+      const tVpcs = vpcsForTenant(tenant);
+      const tSubnets = subnetsForTenant(tenant);
+      const tWorkloads = workloadsForTenant(tenant);
+      const defaultVpcId = String(tVpcs[0]?.id ?? "vpc-prod");
+      const defaultSubId = String(tSubnets[0]?.id ?? "sub-prod");
+      return {
+        nodes: [
+          ...tVpcs.map((v) => ({
+            id: String(v.id),
+            kind: "vpc",
+            label: String(v.name),
+            primaryAddr: String(v.cidrBlock),
+            secondaryAddr: "",
+            status: "synced",
+            metadata: {},
+          })),
+          ...tSubnets.map((s) => ({
+            id: String(s.id),
+            kind: "subnet",
+            label: String(s.name),
+            primaryAddr: String(s.cidrBlock),
+            secondaryAddr: `vlan-${s.vlanId}`,
+            status: "synced",
+            metadata: {},
+            relations: { vpcId: String(s.vpcId), subnetId: String(s.id) },
+          })),
+          ...tWorkloads.map((w) => {
+            const spec = w.spec as { nics?: Array<{ subnetId?: string; ipAddress?: string }> };
+            const nic = spec.nics?.[0];
+            return {
+              id: String(w.id),
+              kind: "vm",
+              label: String(w.name),
+              primaryAddr: nic?.ipAddress ?? "",
+              secondaryAddr: String(w.nodeName),
+              status: "running",
+              metadata: {},
+              relations: { vpcId: defaultVpcId, subnetId: nic?.subnetId ?? "" },
+            };
+          }),
+        ],
+        edges: tWorkloads.map((w) => {
+          const spec = w.spec as { nics?: Array<{ subnetId?: string; vlanId?: number }> };
           const nic = spec.nics?.[0];
           return {
-            id: String(w.id),
-            kind: "vm",
-            label: String(w.name),
-            primaryAddr: nic?.ipAddress ?? "",
-            secondaryAddr: String(w.nodeName),
-            status: "running",
-            metadata: {},
-            relations: { vpcId: "vpc-prod", subnetId: nic?.subnetId ?? "" },
+            id: `edge-${w.id}`,
+            sourceId: nic?.subnetId ?? defaultSubId,
+            targetId: String(w.id),
+            label: `eth0 -> ${nic?.subnetId ?? defaultSubId}`,
+            nicName: "eth0",
+            vlanId: nic?.vlanId ?? 20,
           };
         }),
-      ],
-      edges: state.workloads.map((w) => {
-        const spec = w.spec as { nics?: Array<{ subnetId?: string; vlanId?: number }> };
-        const nic = spec.nics?.[0];
-        return {
-          id: `edge-${w.id}`,
-          sourceId: nic?.subnetId ?? "sub-prod",
-          targetId: String(w.id),
-          label: `eth0 -> ${nic?.subnetId ?? "sub-prod"}`,
-          nicName: "eth0",
-          vlanId: nic?.vlanId ?? 20,
-        };
-      }),
-    });
+      };
+    };
 
     if (url.endsWith("WorkloadService/ListWorkloads")) {
-      await ok({ workloads: state.workloads });
+      await ok({ workloads: workloadsForTenant(reqTenant) });
       return;
     }
     if (url.endsWith("NetworkService/ListVpcs")) {
-      await ok({ vpcs: state.vpcs });
+      await ok({ vpcs: vpcsForTenant(reqTenant) });
       return;
     }
     if (url.endsWith("NetworkService/ListSubnets")) {
-      await ok({ subnets: state.subnets });
+      await ok({ subnets: subnetsForTenant(reqTenant) });
       return;
     }
     if (url.endsWith("StorageService/ListStoragePools")) {
@@ -336,7 +448,7 @@ async function mountMocks(browser: Browser, state: PatchBayTimeMachineMockState)
       return;
     }
     if (url.endsWith("ActivityService/ListActivities")) {
-      await ok({ events: state.activities });
+      await ok({ events: activitiesForTenant(reqTenant) });
       return;
     }
     if (url.endsWith("PluginService/ListPlugins")) {
@@ -356,12 +468,20 @@ async function mountMocks(browser: Browser, state: PatchBayTimeMachineMockState)
       return;
     }
     if (url.endsWith("NetworkService/GetTopology")) {
-      await ok({ topology: currentTopology() });
+      const delayMs = state.delayGetTopologyMsByTenant[reqTenant] ?? 0;
+      if (delayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
+      await ok({ topology: currentTopology(reqTenant) });
       return;
     }
     if (url.endsWith("NetworkService/WatchTopology")) {
+      const delayMs = state.delayGetTopologyMsByTenant[reqTenant] ?? 0;
+      if (delayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
       const payload = Buffer.concat([
-        encodeConnectFrame({ topology: currentTopology() }),
+        encodeConnectFrame({ topology: currentTopology(reqTenant) }),
         encodeConnectEndFrame(),
       ]);
       await route.fulfill({
@@ -408,11 +528,17 @@ async function mountMocks(browser: Browser, state: PatchBayTimeMachineMockState)
       return;
     }
     if (url.endsWith("PatchBayService/RewireWorkloadNic")) {
+      const delayMs = state.delayRewireMsByTenant[reqTenant] ?? 0;
+      if (delayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
       state.lastRewirePayload = body;
+      state.rewireCalls.push(body);
       const wlId = String(body.workloadId ?? "wl-api-01");
       const nicName = String(body.nicName ?? "eth0");
       const targetSub = String(body.targetSubnetId ?? "sub-prod");
-      const wl = state.workloads.find((w) => w.id === wlId);
+      const allocatedIp = reqTenant === "staging-edge" ? "10.30.2.88" : "10.20.1.88";
+      const wl = workloadsForTenant(reqTenant).find((w) => w.id === wlId);
       if (wl) {
         const spec = wl.spec as { nics: Array<Record<string, unknown>> };
         const idx = spec.nics.findIndex((n) => n.nicName === nicName);
@@ -420,14 +546,14 @@ async function mountMocks(browser: Browser, state: PatchBayTimeMachineMockState)
           spec.nics[idx] = {
             ...spec.nics[idx],
             subnetId: targetSub,
-            ipAddress: "10.20.1.88",
+            ipAddress: allocatedIp,
           };
         }
       }
       state.headRev = "rev-003";
       await ok({
         workload: wl,
-        allocatedIp: "10.20.1.88",
+        allocatedIp,
         receipt: { revision: { id: "rev-003", committedAt: "2026-12-05T09:10:00Z" } },
       });
       return;
@@ -460,6 +586,15 @@ async function mountMocks(browser: Browser, state: PatchBayTimeMachineMockState)
       return;
     }
     if (url.endsWith("TimeMachineService/SimulateCherryPickRestore")) {
+      if (state.simulateCherryPickUnimplemented) {
+        await route.fulfill({
+          status: 404,
+          headers: CORS_HEADERS,
+          contentType: "application/json",
+          body: JSON.stringify({ code: "unimplemented", message: "TimeMachineService disabled" }),
+        });
+        return;
+      }
       await ok({
         impact: {
           sourceRevisionId: String(body.sourceRevisionId ?? "rev-001"),
@@ -588,6 +723,62 @@ describe("Ark Patch-Bay & Time-Machine UI", () => {
     await expect(screen.getByTestId("cherrypick-exec-btn")).toBeEnabled();
 
     await slider.fill("1");
+    await expect(screen.getByTestId("cherrypick-exec-btn")).toHaveCount(0);
+  });
+
+  test("clears Patch-Bay state immediately on tenant switch and ignores delayed cross-tenant responses", async ({ screen }) => {
+    await screen.getByRole("button", { name: /Networks/ }).tap();
+    await screen.getByTestId("networks-tab-patchbay").tap();
+    await screen.getByTestId("topo-node-wl-api-01").waitFor();
+
+    await screen.getByTestId("run-trace-btn").tap();
+    await screen.getByTestId("trace-result-card").waitFor();
+
+    state.delayRewireMsByTenant["prod-core"] = 1600;
+    state.delayGetTopologyMsByTenant["staging-edge"] = 1200;
+
+    await screen.getByTestId("patchbay-rewire-workload").selectOption({ value: "wl-api-01" });
+    await screen.getByTestId("patchbay-rewire-subnet").selectOption({ value: "sub-prod" });
+    await screen.getByTestId("patchbay-rewire-btn").tap();
+
+    await screen.getByLabel("Active Tenant").selectOption({ value: "staging-edge" });
+
+    await expect(screen.getByTestId("patchbay-rewire-btn")).toBeDisabled();
+    await expect(screen.getByTestId("topo-node-wl-api-01")).toHaveCount(0);
+    await expect(screen.getByTestId("trace-result-card")).toHaveCount(0);
+
+    await screen.getByTestId("topo-node-wl-stage-01").waitFor();
+    await new Promise((resolve) => setTimeout(resolve, 500));
+
+    await expect(screen.getByTestId("topo-node-wl-api-01")).toHaveCount(0);
+    await expect(screen.getByTestId("topo-node-wl-stage-01")).toBeVisible();
+    await expect(screen.getByTestId("patchbay-rewire-feedback")).toHaveCount(0);
+
+    await screen.getByTestId("patchbay-rewire-workload").selectOption({ value: "wl-stage-01" });
+    await screen.getByTestId("patchbay-rewire-subnet").selectOption({ value: "sub-stage-b" });
+    await expect(screen.getByTestId("patchbay-rewire-btn")).toBeEnabled();
+    await screen.getByTestId("patchbay-rewire-btn").tap();
+    await screen.getByTestId("patchbay-rewire-feedback").waitFor();
+
+    await expect(screen.getByTestId("patchbay-rewire-feedback")).toContainText("10.30.2.88");
+    const lastCall = state.rewireCalls[state.rewireCalls.length - 1];
+    await expect(lastCall?.tenantId).toBe("staging-edge");
+    await expect(lastCall?.workloadId).toBe("wl-stage-01");
+    await expect(lastCall?.targetSubnetId).toBe("sub-stage-b");
+  });
+
+  test("disables Time-Machine restore with explicit notice when backend returns Unimplemented", async ({ screen }) => {
+    state.simulateCherryPickUnimplemented = true;
+    await screen.getByRole("button", "Audit History").tap();
+    await screen.getByTestId("audit-tab-timemachine").tap();
+    const slider = screen.getByTestId("timemachine-slider");
+    await slider.fill("0");
+    await screen.getByTestId("cherrypick-sim-vm-db-primary-01").waitFor();
+
+    await screen.getByTestId("cherrypick-sim-vm-db-primary-01").tap();
+    await screen.getByTestId("timemachine-unavailable-banner").waitFor();
+
+    await expect(screen.getByTestId("cherrypick-sim-vm-db-primary-01")).toBeDisabled();
     await expect(screen.getByTestId("cherrypick-exec-btn")).toHaveCount(0);
   });
 

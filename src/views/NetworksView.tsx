@@ -187,7 +187,7 @@ export function NetworksView() {
         </button>
       </div>
 
-      {networkTab === "patchbay" ? <PatchBayCanvas /> : null}
+      {networkTab === "patchbay" ? <PatchBayCanvas key={activeTenant} /> : null}
 
       {networkTab === "tables" ? (
         <>

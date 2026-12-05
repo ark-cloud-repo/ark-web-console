@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Background,
   Controls,
@@ -164,7 +164,28 @@ export function PatchBayCanvas() {
   const refreshAll = useClusterStore((s) => s.refreshAll);
   const applyMutationReceipt = useClusterStore((s) => s.applyMutationReceipt);
 
-  const [topology, setTopology] = useState<NetworkTopology | null>(null);
+  const [topologyState, setTopologyState] = useState<{
+    tenantId: string;
+    topology: NetworkTopology;
+  } | null>(null);
+  const topology = topologyState?.tenantId === activeTenant ? topologyState.topology : null;
+  const topologyReady = topology !== null;
+  const activeTenantRef = useRef(activeTenant);
+  const prevTenantRef = useRef(activeTenant);
+  const tenantEpochRef = useRef(0);
+  const rewireAbortRef = useRef<AbortController | null>(null);
+  const traceAbortRef = useRef<AbortController | null>(null);
+  activeTenantRef.current = activeTenant;
+
+  const tenantWorkloads = useMemo(
+    () => workloads.filter((w) => !w.tenantId || w.tenantId === activeTenant),
+    [workloads, activeTenant]
+  );
+  const tenantSubnets = useMemo(
+    () => subnets.filter((s) => !s.tenantId || s.tenantId === activeTenant),
+    [subnets, activeTenant]
+  );
+
   const [streamStatus, setStreamStatus] = useState<"streaming" | "connecting" | "error">(
     "connecting"
   );
@@ -181,8 +202,8 @@ export function PatchBayCanvas() {
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
   const selectedRewireWorkload = useMemo(
-    () => workloads.find((w) => w.id === rewireWlId) ?? null,
-    [workloads, rewireWlId]
+    () => tenantWorkloads.find((w) => w.id === rewireWlId) ?? null,
+    [tenantWorkloads, rewireWlId]
   );
 
   const selectedWorkloadNICs = useMemo(() => {
@@ -194,40 +215,47 @@ export function PatchBayCanvas() {
   }, [selectedRewireWorkload]);
 
   useEffect(() => {
-    if (!traceSrcId && workloads.length > 0) {
-      setTraceSrcId(workloads[0].id);
-    }
-    if (!traceDstId && workloads.length > 1) {
-      setTraceDstId(workloads[1].id);
-    } else if (!traceDstId && workloads.length > 0) {
-      setTraceDstId(workloads[0].id);
-    }
-    if (!rewireWlId && workloads.length > 0) {
-      setRewireWlId(workloads[0].id);
-    }
-    if (!rewireSubnetId && subnets.length > 0) {
-      setRewireSubnetId(subnets[0].id);
-    }
-  }, [workloads, subnets, traceSrcId, traceDstId, rewireWlId, rewireSubnetId]);
+    const reqTenant = activeTenant;
+    const isTenantSwitch = prevTenantRef.current !== reqTenant;
+    prevTenantRef.current = reqTenant;
+    const epoch = ++tenantEpochRef.current;
+    activeTenantRef.current = reqTenant;
+    rewireAbortRef.current?.abort();
+    rewireAbortRef.current = null;
+    traceAbortRef.current?.abort();
+    traceAbortRef.current = null;
 
-  useEffect(() => {
-    if (selectedWorkloadNICs.length > 0 && !selectedWorkloadNICs.some((n) => n.nicName === rewireNicName)) {
-      setRewireNicName(selectedWorkloadNICs[0].nicName);
-    }
-  }, [selectedWorkloadNICs, rewireNicName]);
-
-  useEffect(() => {
-    const controller = new AbortController();
+    setTopologyState(null);
     setStreamStatus("connecting");
+    if (isTenantSwitch) {
+      setTraceSrcId("");
+      setTraceDstId("");
+      setTraceResult(null);
+      setTracing(false);
+      setRewireWlId("");
+      setRewireNicName("eth0");
+      setRewireSubnetId("");
+      setRewiring(false);
+      setFeedback(null);
+    }
+
+    const controller = new AbortController();
+    const isCurrent = () =>
+      !controller.signal.aborted &&
+      tenantEpochRef.current === epoch &&
+      activeTenantRef.current === reqTenant;
 
     const loadInitial = async () => {
       try {
-        const res = await networkClient.getTopology({
-          tenantId: activeTenant,
-          vpcId: "",
-        });
-        if (!controller.signal.aborted && res.topology) {
-          setTopology(res.topology);
+        const res = await networkClient.getTopology(
+          {
+            tenantId: reqTenant,
+            vpcId: "",
+          },
+          { signal: controller.signal }
+        );
+        if (isCurrent() && res.topology) {
+          setTopologyState({ tenantId: reqTenant, topology: res.topology });
         }
       } catch {
         return;
@@ -237,17 +265,17 @@ export function PatchBayCanvas() {
     const watch = async () => {
       try {
         for await (const msg of networkClient.watchTopology(
-          { tenantId: activeTenant, vpcId: "" },
+          { tenantId: reqTenant, vpcId: "" },
           { signal: controller.signal }
         )) {
-          if (controller.signal.aborted) break;
+          if (!isCurrent()) break;
           if (msg.topology) {
-            setTopology(msg.topology);
+            setTopologyState({ tenantId: reqTenant, topology: msg.topology });
             setStreamStatus("streaming");
           }
         }
       } catch {
-        if (!controller.signal.aborted) {
+        if (isCurrent()) {
           setStreamStatus("error");
         }
       }
@@ -257,9 +285,43 @@ export function PatchBayCanvas() {
     void watch();
 
     return () => {
+      tenantEpochRef.current += 1;
       controller.abort();
+      rewireAbortRef.current?.abort();
+      traceAbortRef.current?.abort();
     };
   }, [activeTenant]);
+
+  useEffect(() => {
+    if (tenantWorkloads.length > 0) {
+      if (!traceSrcId || !tenantWorkloads.some((w) => w.id === traceSrcId)) {
+        setTraceSrcId(tenantWorkloads[0].id);
+      }
+      if (!traceDstId || !tenantWorkloads.some((w) => w.id === traceDstId)) {
+        setTraceDstId((tenantWorkloads[1] ?? tenantWorkloads[0]).id);
+      }
+      if (!rewireWlId || !tenantWorkloads.some((w) => w.id === rewireWlId)) {
+        setRewireWlId(tenantWorkloads[0].id);
+      }
+    } else {
+      if (traceSrcId) setTraceSrcId("");
+      if (traceDstId) setTraceDstId("");
+      if (rewireWlId) setRewireWlId("");
+    }
+    if (tenantSubnets.length > 0) {
+      if (!rewireSubnetId || !tenantSubnets.some((s) => s.id === rewireSubnetId)) {
+        setRewireSubnetId(tenantSubnets[0].id);
+      }
+    } else if (rewireSubnetId) {
+      setRewireSubnetId("");
+    }
+  }, [tenantWorkloads, tenantSubnets, traceSrcId, traceDstId, rewireWlId, rewireSubnetId]);
+
+  useEffect(() => {
+    if (selectedWorkloadNICs.length > 0 && !selectedWorkloadNICs.some((n) => n.nicName === rewireNicName)) {
+      setRewireNicName(selectedWorkloadNICs[0].nicName);
+    }
+  }, [selectedWorkloadNICs, rewireNicName]);
 
   const traversedNodeVerdicts = useMemo(() => {
     const map = new Map<string, TraceVerdict>();
@@ -310,7 +372,7 @@ export function PatchBayCanvas() {
       });
     });
     workloadBucket.forEach((n, idx) => {
-      const matchedWl = workloads.find((w) => w.id === n.id || w.name === n.label);
+      const matchedWl = tenantWorkloads.find((w) => w.id === n.id || w.name === n.label);
       const wlNICs: FlowNicInfo[] =
         matchedWl?.spec?.nics && matchedWl.spec.nics.length > 0
           ? matchedWl.spec.nics.map((nic) => ({
@@ -395,43 +457,85 @@ export function PatchBayCanvas() {
   }, [topology, workloads, traversedNodeVerdicts, traceResult]);
 
   const executeRewire = async (workloadId: string, targetSubnetId: string, nicName: string) => {
-    if (!workloadId || !targetSubnetId || !nicName) return;
+    if (!topologyReady || !workloadId || !targetSubnetId || !nicName) return;
+    const rawNodes = topology?.nodes ?? [];
+    const hasWorkloadNode = rawNodes.some((n) => n.id === workloadId && isWorkloadKind(n.kind));
+    const hasSubnetNode = rawNodes.some((n) => n.id === targetSubnetId && isSubnetKind(n.kind));
+    if (!hasWorkloadNode || !hasSubnetNode) {
+      setFeedback({ ok: false, text: "Selected endpoint does not belong to active tenant topology" });
+      return;
+    }
+    if (tenantWorkloads.length > 0 && !tenantWorkloads.some((w) => w.id === workloadId)) {
+      setFeedback({ ok: false, text: "Selected workload does not belong to active tenant" });
+      return;
+    }
+    if (tenantSubnets.length > 0 && !tenantSubnets.some((s) => s.id === targetSubnetId)) {
+      setFeedback({ ok: false, text: "Selected subnet does not belong to active tenant" });
+      return;
+    }
+
+    const reqTenant = activeTenant;
+    const epoch = tenantEpochRef.current;
+    rewireAbortRef.current?.abort();
+    const controller = new AbortController();
+    rewireAbortRef.current = controller;
+    const isStale = () =>
+      controller.signal.aborted ||
+      tenantEpochRef.current !== epoch ||
+      activeTenantRef.current !== reqTenant;
+
     setRewiring(true);
     setFeedback(null);
     try {
-      const res = await patchBayClient.rewireWorkloadNic({
-        tenantId: activeTenant,
-        workloadId,
-        nicName,
-        targetSubnetId,
-        mode: TransactionMode.IMMEDIATE,
-        dryRunOnly: false,
-      });
+      const res = await patchBayClient.rewireWorkloadNic(
+        {
+          tenantId: reqTenant,
+          workloadId,
+          nicName,
+          targetSubnetId,
+          mode: TransactionMode.IMMEDIATE,
+          dryRunOnly: false,
+        },
+        { signal: controller.signal }
+      );
+      if (isStale()) return;
       applyMutationReceipt(res.receipt);
-      const updatedTopo = await networkClient.getTopology({
-        tenantId: activeTenant,
-        vpcId: "",
-      });
+      const updatedTopo = await networkClient.getTopology(
+        {
+          tenantId: reqTenant,
+          vpcId: "",
+        },
+        { signal: controller.signal }
+      );
+      if (isStale()) return;
       if (updatedTopo.topology) {
-        setTopology(updatedTopo.topology);
+        setTopologyState({ tenantId: reqTenant, topology: updatedTopo.topology });
       }
       await refreshAll();
+      if (isStale()) return;
       setFeedback({
         ok: true,
         text: `Rewired NIC ${nicName} to ${targetSubnetId} (${res.allocatedIp})`,
       });
     } catch (err) {
+      if (isStale()) return;
       setFeedback({
         ok: false,
         text: err instanceof Error ? err.message : "NIC rewire failed",
       });
     } finally {
-      setRewiring(false);
+      if (
+        rewireAbortRef.current === controller &&
+        tenantEpochRef.current === epoch &&
+        activeTenantRef.current === reqTenant
+      ) {
+        setRewiring(false);
+      }
     }
   };
 
   const handleConnect = (connection: Connection) => {
-    if (!connection.source || !connection.target) return;
+    if (!topologyReady || !connection.source || !connection.target) return;
     const rawNodes = topology?.nodes ?? [];
     const srcNode = rawNodes.find((n) => n.id === connection.source);
     const dstNode = rawNodes.find((n) => n.id === connection.target);
@@ -465,28 +569,49 @@ export function PatchBayCanvas() {
   };
 
   const handleRunTrace = async () => {
-    if (!traceSrcId || !traceDstId) return;
+    if (!topologyReady || !traceSrcId || !traceDstId) return;
+    const reqTenant = activeTenant;
+    const epoch = tenantEpochRef.current;
+    traceAbortRef.current?.abort();
+    const controller = new AbortController();
+    traceAbortRef.current = controller;
+    const isStale = () =>
+      controller.signal.aborted ||
+      tenantEpochRef.current !== epoch ||
+      activeTenantRef.current !== reqTenant;
+
     setTracing(true);
     setFeedback(null);
     try {
-      const dstWl = workloads.find((w) => w.id === traceDstId);
-      const res = await networkDiagnosticsClient.tracePacket({
-        tenantId: activeTenant,
-        sourceWorkloadId: traceSrcId,
-        sourceNicName: "eth0",
-        destinationWorkloadId: traceDstId,
-        destinationIp: dstWl?.spec?.nics[0]?.ipAddress ?? "",
-        protocol: traceProtocol,
-        destinationPort: Number.parseInt(tracePort, 10) || 443,
-      });
+      const dstWl = tenantWorkloads.find((w) => w.id === traceDstId);
+      const res = await networkDiagnosticsClient.tracePacket(
+        {
+          tenantId: reqTenant,
+          sourceWorkloadId: traceSrcId,
+          sourceNicName: "eth0",
+          destinationWorkloadId: traceDstId,
+          destinationIp: dstWl?.spec?.nics[0]?.ipAddress ?? "",
+          protocol: traceProtocol,
+          destinationPort: Number.parseInt(tracePort, 10) || 443,
+        },
+        { signal: controller.signal }
+      );
+      if (isStale()) return;
       setTraceResult(res);
     } catch (err) {
+      if (isStale()) return;
       setFeedback({
         ok: false,
         text: err instanceof Error ? err.message : "Packet trace failed",
       });
     } finally {
-      setTracing(false);
+      if (
+        traceAbortRef.current === controller &&
+        tenantEpochRef.current === epoch &&
+        activeTenantRef.current === reqTenant
+      ) {
+        setTracing(false);
+      }
     }
   };
 
@@ -526,7 +651,7 @@ export function PatchBayCanvas() {
               onChange={(e) => setRewireWlId(e.target.value)}
               className="mono-telemetry h-7 rounded-[4px] border border-[#27272a] bg-[#09090b] px-2 text-[11px] text-[#fafafa]"
             >
-              {workloads.map((w) => (
+              {tenantWorkloads.map((w) => (
                 <option key={w.id} value={w.id}>
                   {w.name}
                 </option>
@@ -552,7 +677,7 @@ export function PatchBayCanvas() {
               onChange={(e) => setRewireSubnetId(e.target.value)}
               className="mono-telemetry h-7 rounded-[4px] border border-[#27272a] bg-[#09090b] px-2 text-[11px] text-[#fafafa]"
             >
-              {subnets.map((s) => (
+              {tenantSubnets.map((s) => (
                 <option key={s.id} value={s.id}>
                   {s.name} ({s.cidrBlock})
                 </option>
@@ -561,7 +686,7 @@ export function PatchBayCanvas() {
             <button
               type="button"
               data-testid="patchbay-rewire-btn"
-              disabled={rewiring || !rewireWlId || !rewireSubnetId || !rewireNicName}
+              disabled={!topologyReady || rewiring || !rewireWlId || !rewireSubnetId || !rewireNicName}
               onClick={() => void executeRewire(rewireWlId, rewireSubnetId, rewireNicName)}
               className="inline-flex h-7 items-center gap-1 rounded-[4px] border border-[#8b5cf6] bg-[#8b5cf6]/20 px-2.5 text-[11px] font-medium text-[#fafafa] hover:bg-[#8b5cf6] disabled:opacity-40"
             >
@@ -629,7 +754,7 @@ export function PatchBayCanvas() {
               onChange={(e) => setTraceSrcId(e.target.value)}
               className="mono-telemetry h-8 w-full rounded-[4px] border border-[#27272a] bg-[#09090b] px-2 text-[12px] text-[#fafafa]"
             >
-              {workloads.map((w) => (
+              {tenantWorkloads.map((w) => (
                 <option key={w.id} value={w.id}>
                   {w.name}
                 </option>
@@ -649,7 +774,7 @@ export function PatchBayCanvas() {
               onChange={(e) => setTraceDstId(e.target.value)}
               className="mono-telemetry h-8 w-full rounded-[4px] border border-[#27272a] bg-[#09090b] px-2 text-[12px] text-[#fafafa]"
             >
-              {workloads.map((w) => (
+              {tenantWorkloads.map((w) => (
                 <option key={w.id} value={w.id}>
                   {w.name}
                 </option>
@@ -698,7 +823,7 @@ export function PatchBayCanvas() {
             <button
               type="button"
               data-testid="run-trace-btn"
-              disabled={tracing || !traceSrcId || !traceDstId}
+              disabled={!topologyReady || tracing || !traceSrcId || !traceDstId}
               onClick={() => void handleRunTrace()}
               className="inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-[4px] bg-[#8b5cf6] px-3 text-[12px] font-medium text-[#fafafa] hover:bg-[#a78bfa] disabled:opacity-40"
             >

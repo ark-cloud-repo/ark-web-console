@@ -114,9 +114,11 @@ function deriveSyncState(
 function deriveLatestRevision(activities: ActivityEvent[], workloads: Workload[]): string {
   const fromActivity = activities.find((a) => a.revisionId)?.revisionId;
   if (fromActivity) return fromActivity;
-  const fromWorkload = workloads.find((w) => w.revision?.id)?.revision?.id;
+const fromWorkload = workloads.find((w) => w.revision?.id)?.revision?.id;
   return fromWorkload ?? "000000";
 }
+
+let refreshSeq = 0;
 
 export const useClusterStore = createStore<ClusterState>((set, get) => ({
   tenants: ["prod-core", "staging-edge", "default"],
@@ -147,7 +149,20 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
   authRequired: false,
 
   setActiveTenant: (tenant) => {
-    set({ activeTenant: tenant, selectedResource: null, consoleSession: null });
+    refreshSeq += 1;
+    set({
+      activeTenant: tenant,
+      workloads: [],
+      vpcs: [],
+      subnets: [],
+      volumes: [],
+      activities: [],
+      latestRevision: "000000",
+      selectedResource: null,
+      consoleSession: null,
+      loading: true,
+      lastError: null,
+    });
     void get().refreshAll();
   },
 
@@ -181,6 +196,7 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
     }),
 
   refreshAll: async () => {
+    const reqSeq = ++refreshSeq;
     const tenantId = get().activeTenant;
     set({ loading: true });
 
@@ -249,6 +265,10 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
           : "Control plane unreachable"
         : null;
 
+    if (reqSeq !== refreshSeq || get().activeTenant !== tenantId) {
+      return;
+    }
+
     set({
       workloads,
       vpcs,
@@ -281,7 +301,7 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
             { tenantId },
             { signal: controller.signal }
           )) {
-            if (controller.signal.aborted) break;
+            if (controller.signal.aborted || get().activeTenant !== tenantId) break;
             set((state) => {
               let next = state.workloads;
               if (msg.eventType === WatchEventType.SNAPSHOT && msg.workload) {
@@ -326,7 +346,7 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
             { tenantId },
             { signal: controller.signal }
           )) {
-            if (controller.signal.aborted || !msg.event) break;
+            if (controller.signal.aborted || get().activeTenant !== tenantId || !msg.event) break;
             const event = msg.event;
             set((state) => {
               const exists = state.activities.some((a) => a.id === event.id);
