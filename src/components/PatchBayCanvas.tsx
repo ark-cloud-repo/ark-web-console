@@ -21,6 +21,7 @@ import {
 import { TransactionMode } from "@ark/proto/ark/v1/transaction_pb";
 import { networkClient, networkDiagnosticsClient, patchBayClient } from "../api/client";
 import { useClusterStore } from "../store/clusterStore";
+import { useTransactionStore } from "../store/transactionStore";
 
 interface FlowNicInfo {
   nicName: string;
@@ -163,6 +164,10 @@ export function PatchBayCanvas() {
   const subnets = useClusterStore((s) => s.subnets);
   const refreshAll = useClusterStore((s) => s.refreshAll);
   const applyMutationReceipt = useClusterStore((s) => s.applyMutationReceipt);
+
+  const txMode = useTransactionStore((s) => s.mode);
+  const addToDraft = useTransactionStore((s) => s.addToDraft);
+  const setCartOpen = useTransactionStore((s) => s.setCartOpen);
 
   const [topology, setTopology] = useState<NetworkTopology | null>(null);
   const [streamStatus, setStreamStatus] = useState<"streaming" | "connecting" | "error">(
@@ -404,22 +409,47 @@ export function PatchBayCanvas() {
         workloadId,
         nicName,
         targetSubnetId,
-        mode: TransactionMode.IMMEDIATE,
-        dryRunOnly: false,
+        mode: txMode,
+        dryRunOnly: txMode === TransactionMode.STAGED,
       });
-      applyMutationReceipt(res.receipt);
-      const updatedTopo = await networkClient.getTopology({
-        tenantId: activeTenant,
-        vpcId: "",
-      });
-      if (updatedTopo.topology) {
-        setTopology(updatedTopo.topology);
+      if (txMode === TransactionMode.STAGED) {
+        if (!res.validation?.valid || !res.stagedOperation) {
+          const failed = res.validation?.results.find((r) => !r.passed);
+          setFeedback({
+            ok: false,
+            text:
+              failed?.errorMessage ||
+              "Staged NIC rewire validation failed; draft cart unchanged",
+          });
+          return;
+        }
+        if (!addToDraft(res.stagedOperation, activeTenant)) {
+          setFeedback({
+            ok: false,
+            text: "Cross-tenant NIC rewire operation blocked for active tenant",
+          });
+          return;
+        }
+        setCartOpen(true);
+        setFeedback({
+          ok: true,
+          text: `Staged NIC rewire (${nicName} -> ${targetSubnetId}, IP ${res.allocatedIp})`,
+        });
+      } else {
+        applyMutationReceipt(res.receipt);
+        const updatedTopo = await networkClient.getTopology({
+          tenantId: activeTenant,
+          vpcId: "",
+        });
+        if (updatedTopo.topology) {
+          setTopology(updatedTopo.topology);
+        }
+        await refreshAll();
+        setFeedback({
+          ok: true,
+          text: `Rewired NIC ${nicName} to ${targetSubnetId} (${res.allocatedIp})`,
+        });
       }
-      await refreshAll();
-      setFeedback({
-        ok: true,
-        text: `Rewired NIC ${nicName} to ${targetSubnetId} (${res.allocatedIp})`,
-      });
     } catch (err) {
       setFeedback({
         ok: false,

@@ -50,7 +50,7 @@ export function StorageView() {
   const refreshAll = useClusterStore((s) => s.refreshAll);
   const applyMutationReceipt = useClusterStore((s) => s.applyMutationReceipt);
 
-  const validateOperations = useTransactionStore((s) => s.validateOperations);
+  const validateSingleOperation = useTransactionStore((s) => s.validateSingleOperation);
   const commitTransaction = useTransactionStore((s) => s.commitTransaction);
   const validating = useTransactionStore((s) => s.validating);
   const committing = useTransactionStore((s) => s.committing);
@@ -121,7 +121,7 @@ export function StorageView() {
   const handleBlurValidate = async () => {
     if (!volName.trim()) return;
     try {
-      const res = await validateOperations([buildVolumeOp()]);
+      const res = await validateSingleOperation([buildVolumeOp()]);
       const failed = res.results.find((r) => !r.passed);
       if (res.valid && !failed) {
         setValidationNote({
@@ -156,7 +156,8 @@ export function StorageView() {
     try {
       const res = await commitTransaction(
         [buildVolumeOp()],
-        `Create volume ${volName.trim()}`
+        `Create volume ${volName.trim()}`,
+        { tenantId: activeTenant }
       );
       applyMutationReceipt(res.receipt, res.activity);
       await refreshAll();
