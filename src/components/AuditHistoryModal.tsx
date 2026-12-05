@@ -7,6 +7,7 @@ import {
   type RollbackImpact,
   SnapshotDiffState,
 } from "@ark/proto/ark/v1/activity_pb";
+import { Code, ConnectError } from "@connectrpc/connect";
 import { activityClient, timeMachineClient } from "../api/client";
 import { useClusterStore } from "../store/clusterStore";
 import {
@@ -15,6 +16,10 @@ import {
   formatTimestamp,
   shortRev,
 } from "../utils/format";
+
+function isUnimplementedError(err: unknown): boolean {
+  return err instanceof ConnectError && err.code === Code.Unimplemented;
+}
 
 function diffBadgeMeta(diff: SnapshotDiffState): {
   label: string;
@@ -72,6 +77,7 @@ export function AuditHistoryModal() {
   const [cherryPickImpact, setCherryPickImpact] = useState<CherryPickImpact | null>(null);
   const [simulatingCherryPick, setSimulatingCherryPick] = useState(false);
   const [executingCherryPick, setExecutingCherryPick] = useState(false);
+  const [restoreUnavailable, setRestoreUnavailable] = useState(false);
 
   const snapshotAbortRef = useRef<AbortController | null>(null);
   const snapshotSeqRef = useRef(0);
@@ -102,6 +108,10 @@ export function AuditHistoryModal() {
       dialog.close();
     }
   }, [open, activities, selectedActivityId, orderedTimeline.length]);
+
+  useEffect(() => {
+    setRestoreUnavailable(false);
+  }, [open, activeTenant]);
 
   useEffect(() => {
     snapshotAbortRef.current?.abort();
@@ -137,6 +147,12 @@ export function AuditHistoryModal() {
         setSnapshot(res);
       } catch (err) {
         if (controller.signal.aborted || reqSeq !== snapshotSeqRef.current) {
+          return;
+        }
+        if (isUnimplementedError(err)) {
+          setRestoreUnavailable(true);
+          setCherryPickImpact(null);
+          setError("Time-Machine restore service is not enabled on the connected control plane.");
           return;
         }
         setError(err instanceof Error ? err.message : "Failed to load point-in-time state");
@@ -196,7 +212,7 @@ export function AuditHistoryModal() {
   };
 
   const handleSimulateCherryPick = async (resourceKind: string, targetName: string) => {
-    if (!selectedRevId || !snapshot || snapshot.revisionId !== selectedRevId) return;
+    if (restoreUnavailable || !selectedRevId || !snapshot || snapshot.revisionId !== selectedRevId) return;
     simAbortRef.current?.abort();
     const controller = new AbortController();
     simAbortRef.current = controller;
@@ -223,6 +239,12 @@ export function AuditHistoryModal() {
       if (controller.signal.aborted || reqSeq !== simSeqRef.current) {
         return;
       }
+      if (isUnimplementedError(err)) {
+        setRestoreUnavailable(true);
+        setCherryPickImpact(null);
+        setError("Time-Machine restore service is not enabled on the connected control plane.");
+        return;
+      }
       setError(err instanceof Error ? err.message : "Restore simulation failed");
     } finally {
       if (!controller.signal.aborted && reqSeq === simSeqRef.current) {
@@ -232,6 +254,7 @@ export function AuditHistoryModal() {
   };
 
   const restoreReady =
+    !restoreUnavailable &&
     Boolean(selectedRevId) &&
     Boolean(snapshot && snapshot.revisionId === selectedRevId) &&
     Boolean(
@@ -259,6 +282,12 @@ export function AuditHistoryModal() {
       setCherryPickImpact(null);
       await refreshAll();
     } catch (err) {
+      if (isUnimplementedError(err)) {
+        setRestoreUnavailable(true);
+        setCherryPickImpact(null);
+        setError("Time-Machine restore service is not enabled on the connected control plane.");
+        return;
+      }
       setError(err instanceof Error ? err.message : "Resource restore failed");
     } finally {
       setExecutingCherryPick(false);
@@ -373,6 +402,15 @@ export function AuditHistoryModal() {
               />
             </div>
 
+            {restoreUnavailable ? (
+              <div
+                data-testid="timemachine-unavailable-banner"
+                className="rounded-[4px] border border-[#fbbf24]/40 bg-[#fbbf24]/10 px-3 py-2 text-[11px] text-[#fbbf24]"
+              >
+                Single-resource Time-Machine restore is unavailable on the current backend deployment.
+              </div>
+            ) : null}
+
             {error ? (
               <div className="rounded-[4px] border border-[#f43f5e]/40 bg-[#f43f5e]/10 px-3 py-2 text-[11px] text-[#f43f5e]">
                 {error}
@@ -424,7 +462,7 @@ export function AuditHistoryModal() {
                             <button
                               type="button"
                               data-testid={`cherrypick-sim-${entry.name}`}
-                              disabled={simulatingCherryPick}
+                              disabled={simulatingCherryPick || restoreUnavailable}
                               onClick={() =>
                                 void handleSimulateCherryPick(entry.kind, entry.name)
                               }

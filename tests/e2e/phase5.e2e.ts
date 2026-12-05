@@ -1194,4 +1194,45 @@ describe("Ark Phase 5 UX Console", () => {
     await expect(state.lastCommitPayload?.ghostDraftId ?? "").toBe("");
     await expect(state.lastCommitPayload?.expectedHeadRevisionId).toBe("rev-staging-01");
   });
+
+  test("preserves same-NIC rewire queued while commit is in flight", async ({ screen }) => {
+    await screen.getByTestId("tx-mode-toggle").tap();
+    await screen.getByRole("button", { name: /Networks/ }).tap();
+    await screen.getByTestId("networks-tab-patchbay").tap();
+    await screen.getByTestId("topo-node-wl-api-01").waitFor();
+
+    await screen.getByTestId("patchbay-rewire-workload").selectOption({ value: "wl-api-01" });
+    await screen.getByTestId("patchbay-rewire-nic").selectOption({ value: "eth0" });
+    await screen.getByTestId("patchbay-rewire-subnet").selectOption({ value: "sub-prod" });
+    await screen.getByTestId("patchbay-rewire-btn").tap();
+
+    await screen.getByTestId("draft-op-vm-api-01").waitFor();
+    await screen.getByTestId("draft-validate-btn").tap();
+    await screen.getByTestId("draft-validation-status").waitFor();
+
+    state.delayNextCommitMs = 700;
+    await screen.getByTestId("draft-commit-btn").tap();
+
+    await screen.getByRole("button", "Close Draft Cart").tap();
+    await screen.getByTestId("patchbay-rewire-workload").selectOption({ value: "wl-api-01" });
+    await screen.getByTestId("patchbay-rewire-nic").selectOption({ value: "eth0" });
+    await screen.getByTestId("patchbay-rewire-subnet").selectOption({ value: "sub-edge" });
+    await screen.getByTestId("patchbay-rewire-btn").tap();
+
+    await new Promise((resolve) => setTimeout(resolve, 850));
+    await expect(screen.getByTestId("draft-cart-drawer")).toBeVisible();
+    await expect(screen.getByTestId("draft-cart-trigger")).toContainText("Draft Cart (1)");
+    await expect(screen.getByTestId("draft-op-vm-api-01")).toBeVisible();
+    await expect(screen.getByTestId("draft-commit-btn")).toBeDisabled();
+
+    await screen.getByTestId("draft-validate-btn").tap();
+    await screen.getByTestId("draft-validation-status").waitFor();
+    await screen.getByTestId("draft-commit-btn").tap();
+    await expect(screen.getByTestId("draft-cart-drawer")).toHaveCount(0);
+
+    const ops2 = (state.lastCommitPayload?.operations as Array<Record<string, unknown>>) ?? [];
+    await expect(ops2).toHaveLength(1);
+    const nics2 = ((ops2[0]?.spec as Record<string, unknown>)?.nics as Array<Record<string, unknown>>) ?? [];
+    await expect(nics2[0]?.subnet_id).toBe("sub-edge");
+  });
 });

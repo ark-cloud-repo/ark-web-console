@@ -27,6 +27,11 @@ export interface GhostDraftContext {
   needsRevalidation: boolean;
 }
 
+export interface DraftCartEntry {
+  localId: string;
+  operation: TransactionOperation;
+}
+
 export interface CommitTransactionOptions {
   mode?: TransactionMode;
   tenantId?: string;
@@ -34,10 +39,12 @@ export interface CommitTransactionOptions {
   ghostDraftId?: string;
   ghostConfirmed?: boolean;
   fromDraftQueue?: boolean;
+  submittedLocalIds?: string[];
 }
 
 export interface TenantCartState {
   draftComment: string;
+  draftEntries: DraftCartEntry[];
   draftQueue: TransactionOperation[];
   cartVersion: number;
   validatedCartVersion: number | null;
@@ -91,10 +98,17 @@ export interface TransactionState extends TenantCartState {
 }
 
 const cartValidationSeqByTenant: Record<string, number> = {};
+let draftEntrySeq = 0;
+
+function nextDraftLocalId(): string {
+  draftEntrySeq += 1;
+  return `draft-entry-${draftEntrySeq}`;
+}
 
 function emptyTenantCart(): TenantCartState {
   return {
     draftComment: "",
+    draftEntries: [],
     draftQueue: [],
     cartVersion: 0,
     validatedCartVersion: null,
@@ -117,6 +131,7 @@ function normalizeTenantId(tenantId?: string, fallback = DEFAULT_TENANT_ID): str
 function projectCartFields(cart: TenantCartState): TenantCartState {
   return {
     draftComment: cart.draftComment,
+    draftEntries: cart.draftEntries,
     draftQueue: cart.draftQueue,
     cartVersion: cart.cartVersion,
     validatedCartVersion: cart.validatedCartVersion,
@@ -243,31 +258,46 @@ export const useTransactionStore = createStore<TransactionState>((set, get) => {
             ...op,
             tenantId: targetTenant,
           });
-      applyTenantUpdate(targetTenant, (cart) => ({
-        ...cart,
-        draftQueue: [...cart.draftQueue, normalizedOp],
-        cartVersion: cart.cartVersion + 1,
-        validatedCartVersion: null,
-        validatedTenantId: "",
-        expectedHeadRevisionId: "",
-        executionOrderIds: [],
-        activeGhostDraft: cart.activeGhostDraft
-          ? {
-              ...cart.activeGhostDraft,
-              ghostConfirmed: false,
-              needsRevalidation: true,
-              headRevisionId: "",
-            }
-          : null,
-        lastValidation: null,
-        lastError: null,
-      }));
+      applyTenantUpdate(targetTenant, (cart) => {
+        const nextEntries = [
+          ...cart.draftEntries,
+          { localId: nextDraftLocalId(), operation: normalizedOp },
+        ];
+        return {
+          ...cart,
+          draftEntries: nextEntries,
+          draftQueue: nextEntries.map((entry) => entry.operation),
+          cartVersion: cart.cartVersion + 1,
+          validatedCartVersion: null,
+          validatedTenantId: "",
+          expectedHeadRevisionId: "",
+          executionOrderIds: [],
+          activeGhostDraft: cart.activeGhostDraft
+            ? {
+                ...cart.activeGhostDraft,
+                ghostConfirmed: false,
+                needsRevalidation: true,
+                headRevisionId: "",
+              }
+            : null,
+          lastValidation: null,
+          lastError: null,
+        };
+      });
       return true;
     },
 
-    removeFromDraft: (operationId, tenantId) =>
+    removeFromDraft: (operationOrLocalId, tenantId) =>
       applyTenantUpdate(tenantId, (cart) => {
-        const nextQueue = cart.draftQueue.filter((item) => item.operationId !== operationId);
+        const matchByLocalId = cart.draftEntries.some(
+          (entry) => entry.localId === operationOrLocalId
+        );
+        const nextEntries = matchByLocalId
+          ? cart.draftEntries.filter((entry) => entry.localId !== operationOrLocalId)
+          : cart.draftEntries.filter(
+              (entry) => entry.operation.operationId !== operationOrLocalId
+            );
+        const nextQueue = nextEntries.map((entry) => entry.operation);
         const hasGhostOps = nextQueue.some((item) => Boolean(item.sourceGhostDraftId));
         const nextGhost =
           nextQueue.length === 0 || (cart.activeGhostDraft && !hasGhostOps)
@@ -282,6 +312,7 @@ export const useTransactionStore = createStore<TransactionState>((set, get) => {
               : null;
         return {
           ...cart,
+          draftEntries: nextEntries,
           draftQueue: nextQueue,
           cartVersion: cart.cartVersion + 1,
           validatedCartVersion: null,
@@ -297,6 +328,7 @@ export const useTransactionStore = createStore<TransactionState>((set, get) => {
     clearDraft: (tenantId) =>
       applyTenantUpdate(tenantId, (cart) => ({
         ...cart,
+        draftEntries: [],
         draftQueue: [],
         draftComment: "",
         cartVersion: cart.cartVersion + 1,
@@ -377,26 +409,33 @@ export const useTransactionStore = createStore<TransactionState>((set, get) => {
       }
 
       const targetCart = state.cartsByTenant[targetTenant] ?? emptyTenantCart();
-      const baseQueue = opts?.replaceExistingGhost
-        ? targetCart.draftQueue.filter((op) => !op.sourceGhostDraftId?.trim())
-        : targetCart.draftQueue;
-      const existingIds = new Set(baseQueue.map((op) => op.operationId));
-      const stampedOps = resp.operations.map((op) => {
+      const baseEntries = opts?.replaceExistingGhost
+        ? targetCart.draftEntries.filter(
+            (entry) => !entry.operation.sourceGhostDraftId?.trim()
+          )
+        : targetCart.draftEntries;
+      const existingIds = new Set(baseEntries.map((entry) => entry.operation.operationId));
+      const stampedEntries: DraftCartEntry[] = resp.operations.map((op) => {
         let nextId = op.operationId || crypto.randomUUID();
         if (existingIds.has(nextId)) {
           nextId = `${nextId}-${crypto.randomUUID().slice(0, 8)}`;
         }
         existingIds.add(nextId);
-        return create(TransactionOperationSchema, {
+        const normalizedOp = create(TransactionOperationSchema, {
           ...op,
           operationId: nextId,
           tenantId: op.tenantId?.trim() || targetTenant,
           sourceGhostDraftId: ghostId,
         });
+        return {
+          localId: nextDraftLocalId(),
+          operation: normalizedOp,
+        };
       });
 
-      const hadExisting = baseQueue.length > 0;
-      const mergedQueue = [...baseQueue, ...stampedOps];
+      const hadExisting = baseEntries.length > 0;
+      const mergedEntries = [...baseEntries, ...stampedEntries];
+      const mergedQueue = mergedEntries.map((entry) => entry.operation);
       const nextVersion = targetCart.cartVersion + 1;
       const initialHead =
         resp.ghostPreview?.headRevisionId || resp.validation?.headRevisionId || "";
@@ -406,6 +445,7 @@ export const useTransactionStore = createStore<TransactionState>((set, get) => {
         (cart) => ({
           ...cart,
           draftComment: cart.draftComment || resp.comment || "Jev Ghost Blueprint",
+          draftEntries: mergedEntries,
           draftQueue: mergedQueue,
           cartVersion: nextVersion,
           lastValidation: hadExisting ? null : (resp.validation ?? null),
@@ -577,7 +617,24 @@ export const useTransactionStore = createStore<TransactionState>((set, get) => {
         committing: true,
         lastError: null,
       }));
-      const submittedIds = new Set(ops.map((op) => op.operationId));
+      const submittedLocalIdSet = new Set<string>(opts?.submittedLocalIds ?? []);
+      if (submittedLocalIdSet.size === 0 && opts?.fromDraftQueue) {
+        for (const op of ops) {
+          let matched = targetCart.draftEntries.find(
+            (entry) => !submittedLocalIdSet.has(entry.localId) && entry.operation === op
+          );
+          if (!matched) {
+            matched = targetCart.draftEntries.find(
+              (entry) =>
+                !submittedLocalIdSet.has(entry.localId) &&
+                entry.operation.operationId === op.operationId
+            );
+          }
+          if (matched) {
+            submittedLocalIdSet.add(matched.localId);
+          }
+        }
+      }
       const reqMode = opts?.mode ?? state.mode;
       const expectedHead =
         opts?.expectedHeadRevisionId ??
@@ -597,12 +654,16 @@ export const useTransactionStore = createStore<TransactionState>((set, get) => {
           const isActive = get().activeTenantId === targetTenant;
           let nextCartOpen: boolean | undefined;
           applyTenantUpdate(targetTenant, (cur) => {
-            const remaining = cur.draftQueue.filter((op) => !submittedIds.has(op.operationId));
+            const remainingEntries = cur.draftEntries.filter(
+              (entry) => !submittedLocalIdSet.has(entry.localId)
+            );
+            const remaining = remainingEntries.map((entry) => entry.operation);
             if (remaining.length === 0) {
               if (isActive) nextCartOpen = false;
               return {
                 ...cur,
                 committing: false,
+                draftEntries: [],
                 draftQueue: [],
                 draftComment: "",
                 cartVersion: cur.cartVersion + 1,
@@ -622,6 +683,7 @@ export const useTransactionStore = createStore<TransactionState>((set, get) => {
             return {
               ...cur,
               committing: false,
+              draftEntries: remainingEntries,
               draftQueue: remaining,
               cartVersion: cur.cartVersion + 1,
               validatedCartVersion: null,

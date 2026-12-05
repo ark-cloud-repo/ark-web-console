@@ -12,6 +12,7 @@ export function DraftCartDrawer() {
 
   const cartOpen = useTransactionStore((s) => s.cartOpen);
   const setCartOpen = useTransactionStore((s) => s.setCartOpen);
+  const draftEntries = useTransactionStore((s) => s.draftEntries);
   const draftQueue = useTransactionStore((s) => s.draftQueue);
   const cartVersion = useTransactionStore((s) => s.cartVersion);
   const validatedCartVersion = useTransactionStore((s) => s.validatedCartVersion);
@@ -38,16 +39,16 @@ export function DraftCartDrawer() {
     setSubmitError(null);
   }, [activeTenant]);
 
-  const orderedOps = useMemo(() => {
-    if (executionOrderIds.length === 0) return draftQueue;
+  const orderedEntries = useMemo(() => {
+    if (executionOrderIds.length === 0) return draftEntries;
     const rank = new Map<string, number>();
     executionOrderIds.forEach((id, idx) => rank.set(id, idx));
-    return [...draftQueue].sort((a, b) => {
-      const ra = rank.get(a.operationId) ?? Number.MAX_SAFE_INTEGER;
-      const rb = rank.get(b.operationId) ?? Number.MAX_SAFE_INTEGER;
+    return [...draftEntries].sort((a, b) => {
+      const ra = rank.get(a.operation.operationId) ?? Number.MAX_SAFE_INTEGER;
+      const rb = rank.get(b.operation.operationId) ?? Number.MAX_SAFE_INTEGER;
       return ra - rb;
     });
-  }, [draftQueue, executionOrderIds]);
+  }, [draftEntries, executionOrderIds]);
 
   if (!cartOpen) return null;
 
@@ -109,10 +110,13 @@ export function DraftCartDrawer() {
       return;
     }
     setSubmitError(null);
+    const entriesToCommit = draftEntries;
+    const opsToCommit = entriesToCommit.map((entry) => entry.operation);
+    const submittedLocalIds = entriesToCommit.map((entry) => entry.localId);
     try {
       const res = await commitTransaction(
-        draftQueue,
-        draftComment.trim() || `Commit staged batch (${draftQueue.length} ops)`,
+        opsToCommit,
+        draftComment.trim() || `Commit staged batch (${opsToCommit.length} ops)`,
         {
           mode: TransactionMode.STAGED,
           tenantId: activeTenant,
@@ -120,6 +124,7 @@ export function DraftCartDrawer() {
           ghostDraftId: activeGhostDraft?.ghostDraftId ?? "",
           ghostConfirmed: Boolean(activeGhostDraft?.ghostConfirmed),
           fromDraftQueue: true,
+          submittedLocalIds,
         }
       );
       applyMutationReceipt(res.receipt, res.activity);
@@ -239,7 +244,7 @@ export function DraftCartDrawer() {
         </div>
 
         <div className="flex items-center justify-between text-[11px] uppercase tracking-wider text-[#a1a1aa]">
-          <span>Execution Order ({orderedOps.length})</span>
+          <span>Execution Order ({orderedEntries.length})</span>
           {expectedHeadRevisionId ? (
             <span className="mono-telemetry text-[#a78bfa]">
               HeadLock #{expectedHeadRevisionId.slice(0, 7)}
@@ -247,19 +252,20 @@ export function DraftCartDrawer() {
           ) : null}
         </div>
 
-        {orderedOps.length === 0 ? (
+        {orderedEntries.length === 0 ? (
           <div className="rounded-[4px] border border-[#27272a] bg-[#09090b] px-3 py-8 text-center text-[12px] text-[#71717a]">
             Draft Cart is empty. Switch header mode to STAGED or compile via Jev AI.
           </div>
         ) : (
           <ul data-testid="draft-op-list" className="space-y-2">
-            {orderedOps.map((op, index) => {
+            {orderedEntries.map((entry, index) => {
+              const op = entry.operation;
               const opResult = lastValidation?.results.find(
                 (r) => r.operationId === op.operationId
               );
               return (
                 <li
-                  key={op.operationId}
+                  key={entry.localId}
                   data-testid={`draft-op-${op.targetName}`}
                   className="rounded-[4px] border border-[#27272a] bg-[#09090b] p-2.5"
                 >
@@ -279,7 +285,7 @@ export function DraftCartDrawer() {
                       type="button"
                       aria-label={`Remove ${op.targetName} from draft`}
                       disabled={committing}
-                      onClick={() => removeFromDraft(op.operationId)}
+                      onClick={() => removeFromDraft(entry.localId)}
                       className="rounded-[4px] border border-[#27272a] bg-[#18181b] p-1 text-[#a1a1aa] hover:border-[#f43f5e]/50 hover:text-[#f43f5e] disabled:opacity-40"
                     >
                       <Trash2 className="h-3 w-3" />
