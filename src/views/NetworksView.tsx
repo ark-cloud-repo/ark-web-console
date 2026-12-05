@@ -1,6 +1,10 @@
 import { useEffect, useId, useState, type FormEvent } from "react";
 import { Plus, Trash2, X } from "lucide-react";
-import { OperationAction, ResourceKind } from "@ark/proto/ark/v1/transaction_pb";
+import {
+  OperationAction,
+  ResourceKind,
+  TransactionMode,
+} from "@ark/proto/ark/v1/transaction_pb";
 import { networkClient } from "../api/client";
 import { PatchBayCanvas } from "../components/PatchBayCanvas";
 import { useClusterStore } from "../store/clusterStore";
@@ -21,7 +25,10 @@ export function NetworksView() {
   const refreshAll = useClusterStore((s) => s.refreshAll);
   const applyMutationReceipt = useClusterStore((s) => s.applyMutationReceipt);
 
-  const validateOperations = useTransactionStore((s) => s.validateOperations);
+  const txMode = useTransactionStore((s) => s.mode);
+  const addToDraft = useTransactionStore((s) => s.addToDraft);
+  const setCartOpen = useTransactionStore((s) => s.setCartOpen);
+  const validateSingleOperation = useTransactionStore((s) => s.validateSingleOperation);
   const commitTransaction = useTransactionStore((s) => s.commitTransaction);
   const validating = useTransactionStore((s) => s.validating);
   const committing = useTransactionStore((s) => s.committing);
@@ -45,7 +52,10 @@ export function NetworksView() {
   const drawerHeadingId = useId();
 
   useEffect(() => {
-    if (!selectedVpcId && vpcs.length > 0) {
+    if (
+      (!selectedVpcId || !vpcs.some((v) => v.id === selectedVpcId)) &&
+      vpcs.length > 0
+    ) {
       setSelectedVpcId(vpcs[0].id);
     }
   }, [vpcs, selectedVpcId]);
@@ -74,7 +84,7 @@ export function NetworksView() {
   const handleBlurValidate = async () => {
     if (!subnetName.trim() && !cidrBlock.trim()) return;
     try {
-      const res = await validateOperations([buildSubnetOp()]);
+      const res = await validateSingleOperation([buildSubnetOp()]);
       const failed = res.results.find((r) => !r.passed);
       if (res.valid && !failed) {
         setValidationNote({
@@ -107,7 +117,18 @@ export function NetworksView() {
       return;
     }
     try {
-      const res = await commitTransaction([buildSubnetOp()], `Create subnet ${subnetName.trim()}`);
+      const op = buildSubnetOp();
+      if (txMode === TransactionMode.STAGED) {
+        addToDraft(op, activeTenant);
+        setSubnetName("");
+        setValidationNote(null);
+        setCreateSubnetOpen(false);
+        setCartOpen(true);
+        return;
+      }
+      const res = await commitTransaction([op], `Create subnet ${subnetName.trim()}`, {
+        tenantId: activeTenant,
+      });
       applyMutationReceipt(res.receipt, res.activity);
       await refreshAll();
       setSubnetName("");
@@ -527,7 +548,11 @@ export function NetworksView() {
                 disabled={committing}
                 className="h-8 rounded-[4px] bg-[#8b5cf6] px-3.5 text-[12px] font-medium text-[#fafafa] hover:bg-[#a78bfa]"
               >
-                {committing ? "Committing..." : "Create Subnet"}
+                {txMode === TransactionMode.STAGED
+                  ? "Stage to Draft Cart"
+                  : committing
+                    ? "Committing..."
+                    : "Create Subnet"}
               </button>
             </div>
           </form>

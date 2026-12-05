@@ -1,0 +1,1401 @@
+import { type Browser, beforeEach, describe, test } from "@e2e-dev/web";
+import { expect } from "e2e";
+
+function encodeConnectFrame(payload: unknown): Uint8Array {
+  const json = Buffer.from(JSON.stringify(payload), "utf-8");
+  const header = Buffer.alloc(5);
+  header.writeUInt8(0, 0);
+  header.writeUInt32BE(json.length, 1);
+  return Buffer.concat([header, json]);
+}
+
+function encodeConnectEndFrame(): Uint8Array {
+  const json = Buffer.from("{}", "utf-8");
+  const header = Buffer.alloc(5);
+  header.writeUInt8(2, 0);
+  header.writeUInt32BE(json.length, 1);
+  return Buffer.concat([header, json]);
+}
+
+const CORS_HEADERS: Record<string, string> = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+  "Access-Control-Allow-Headers": "*",
+};
+
+interface Phase5MockState {
+  headRev: string;
+  headRevByTenant: Record<string, string>;
+  workloads: Array<Record<string, unknown>>;
+  vpcs: Array<Record<string, unknown>>;
+  subnets: Array<Record<string, unknown>>;
+  activities: Array<Record<string, unknown>>;
+  lastCommitPayload: Record<string, unknown> | null;
+  lastValidatePayload: Record<string, unknown> | null;
+  lastRewirePayload: Record<string, unknown> | null;
+  delayRev002Ms: number;
+  delayNextCommitMs: number;
+  delayNextValidateMs: number;
+  failNextValidateMessage: string;
+  delayGetTopologyMsByTenant: Record<string, number>;
+  delayRewireMsByTenant: Record<string, number>;
+  delayRefreshMsByTenant: Record<string, number>;
+  delayExecuteRestoreMsByTenant: Record<string, number>;
+  rewireCalls: Array<Record<string, unknown>>;
+  simulateCherryPickUnimplemented: boolean;
+  failNextCommitMessage: string;
+  failNextStagedRewire: boolean;
+  nodes: Array<Record<string, unknown>>;
+  rewired: boolean;
+  restored: boolean;
+}
+
+function createPhase5State(): Phase5MockState {
+  return {
+    headRev: "rev-002",
+    headRevByTenant: {
+      "prod-core": "rev-002",
+      "staging-edge": "rev-staging-01",
+      default: "rev-default-01",
+    },
+    lastCommitPayload: null,
+    lastValidatePayload: null,
+    lastRewirePayload: null,
+    delayRev002Ms: 0,
+    delayNextCommitMs: 0,
+    delayNextValidateMs: 0,
+    failNextValidateMessage: "",
+    delayGetTopologyMsByTenant: {},
+    delayRewireMsByTenant: {},
+    delayRefreshMsByTenant: {},
+    delayExecuteRestoreMsByTenant: {},
+    rewireCalls: [],
+    simulateCherryPickUnimplemented: false,
+    failNextCommitMessage: "",
+    failNextStagedRewire: false,
+    rewired: false,
+    restored: false,
+    workloads: [
+      {
+        id: "wl-vm-db-01",
+        tenantId: "prod-core",
+        name: "vm-db-primary-01",
+        kind: 1,
+        status: 2,
+        statusDetail: "Running",
+        nodeName: "ark-node-01",
+        spec: {
+          vcpu: 4,
+          memoryMib: "8192",
+          imageRef: "registry.ark.internal/ubuntu-24.04:lts",
+          gpuProfile: "",
+          nics: [
+            {
+              nicName: "eth0",
+              subnetId: "sub-prod",
+              ipAddress: "10.20.1.10",
+              macAddress: "52:54:00:a1:2c:09",
+              floatingIp: "",
+              vlanId: 20,
+            },
+          ],
+          volumes: [],
+          labels: {},
+        },
+        telemetry: {
+          cpuPercent: 32.0,
+          memoryUsedMib: "4096",
+          diskIops: "4200",
+          netRxBps: "800000",
+          netTxBps: "410000",
+        },
+        revision: { id: "rev-002", committedAt: "2026-12-05T09:05:00Z" },
+        relations: { vpcId: "vpc-prod", subnetId: "sub-prod", nodeId: "ark-node-01", volumeIds: [] },
+      },
+      {
+        id: "wl-api-01",
+        tenantId: "prod-core",
+        name: "vm-api-01",
+        kind: 1,
+        status: 2,
+        statusDetail: "Running",
+        nodeName: "ark-node-01",
+        spec: {
+          vcpu: 2,
+          memoryMib: "4096",
+          imageRef: "registry.ark.internal/ubuntu-24.04:lts",
+          gpuProfile: "",
+          nics: [
+            {
+              nicName: "eth0",
+              subnetId: "sub-edge",
+              ipAddress: "10.20.2.15",
+              macAddress: "52:54:00:b2:11:04",
+              floatingIp: "",
+              vlanId: 30,
+            },
+            {
+              nicName: "eth1",
+              subnetId: "sub-edge",
+              ipAddress: "10.20.2.16",
+              macAddress: "52:54:00:b2:11:05",
+              floatingIp: "",
+              vlanId: 30,
+            },
+          ],
+          volumes: [],
+          labels: {},
+        },
+        telemetry: {
+          cpuPercent: 18.0,
+          memoryUsedMib: "2048",
+          diskIops: "900",
+          netRxBps: "300000",
+          netTxBps: "210000",
+        },
+        revision: { id: "rev-001", committedAt: "2026-12-05T09:00:00Z" },
+        relations: { vpcId: "vpc-prod", subnetId: "sub-edge", nodeId: "ark-node-01", volumeIds: [] },
+      },
+      {
+        id: "wl-staging-01",
+        tenantId: "staging-edge",
+        name: "vm-staging-base",
+        kind: 1,
+        status: 2,
+        statusDetail: "Running",
+        nodeName: "ark-node-01",
+        spec: {
+          vcpu: 2,
+          memoryMib: "2048",
+          imageRef: "registry.ark.internal/ubuntu-24.04:lts",
+          gpuProfile: "",
+          nics: [
+            {
+              nicName: "eth0",
+              subnetId: "sub-staging",
+              ipAddress: "10.30.1.10",
+              macAddress: "52:54:00:c3:11:01",
+              floatingIp: "",
+              vlanId: 50,
+            },
+          ],
+          volumes: [],
+          labels: {},
+        },
+        telemetry: {
+          cpuPercent: 10.0,
+          memoryUsedMib: "1024",
+          diskIops: "300",
+          netRxBps: "120000",
+          netTxBps: "90000",
+        },
+        revision: { id: "rev-staging-01", committedAt: "2026-12-05T08:50:00Z" },
+        relations: { vpcId: "vpc-staging", subnetId: "sub-staging", nodeId: "ark-node-01", volumeIds: [] },
+      },
+    ],
+    vpcs: [
+      {
+        id: "vpc-prod",
+        tenantId: "prod-core",
+        name: "vpc-prod",
+        cidrBlock: "10.20.0.0/16",
+        routerName: "lr-vpc-prod",
+        vni: 1001,
+        mtu: 9000,
+        synced: true,
+      },
+      {
+        id: "vpc-staging",
+        tenantId: "staging-edge",
+        name: "vpc-staging",
+        cidrBlock: "10.30.0.0/16",
+        routerName: "lr-vpc-staging",
+        vni: 1002,
+        mtu: 9000,
+        synced: true,
+      },
+    ],
+    subnets: [
+      {
+        id: "sub-prod",
+        tenantId: "prod-core",
+        vpcId: "vpc-prod",
+        name: "subnet-prod",
+        cidrBlock: "10.20.1.0/24",
+        gatewayIp: "10.20.1.1",
+        vlanId: 20,
+        mtu: 9000,
+        natOutgoing: true,
+        allocatedIps: 2,
+        totalIps: 253,
+        synced: true,
+      },
+      {
+        id: "sub-edge",
+        tenantId: "prod-core",
+        vpcId: "vpc-prod",
+        name: "subnet-edge",
+        cidrBlock: "10.20.2.0/24",
+        gatewayIp: "10.20.2.1",
+        vlanId: 30,
+        mtu: 9000,
+        natOutgoing: true,
+        allocatedIps: 2,
+        totalIps: 253,
+        synced: true,
+      },
+      {
+        id: "sub-staging",
+        tenantId: "staging-edge",
+        vpcId: "vpc-staging",
+        name: "subnet-staging",
+        cidrBlock: "10.30.1.0/24",
+        gatewayIp: "10.30.1.1",
+        vlanId: 50,
+        mtu: 9000,
+        natOutgoing: true,
+        allocatedIps: 1,
+        totalIps: 253,
+        synced: true,
+      },
+    ],
+    nodes: [
+      {
+        name: "ark-node-01",
+        internalIp: "192.168.10.11",
+        roles: [1, 2, 3, 4],
+        talosVersion: "v1.9.5",
+        kubernetesVersion: "v1.32.3",
+        kubevirtVersion: "v1.4.0",
+        activeSlot: "A",
+        ready: true,
+        cpuCores: 64,
+        cpuUsagePercent: 18,
+        memoryTotalMib: "131072",
+        memoryUsedMib: "32768",
+        runningWorkloadCount: 2,
+      },
+    ],
+    activities: [
+      {
+        id: "act-002",
+        tenantId: "prod-core",
+        revisionId: "rev-002",
+        title: "Scale vm-db-primary-01 to 4 vCPU",
+        actor: "operator@ark.local",
+        sourceIp: "10.0.1.5",
+        status: 1,
+        actions: [
+          {
+            actionType: 2,
+            badgeLabel: "UPDATE VM",
+            targetKind: "VirtualMachine",
+            targetName: "vm-db-primary-01",
+            summary: "Scaled vCPU from 2 to 4",
+            deltas: [{ field: "spec.vcpu", beforeValue: "2", afterValue: "4" }],
+            stateLabel: "Applied",
+          },
+        ],
+        occurredAt: "2026-12-05T09:05:00Z",
+      },
+      {
+        id: "act-001",
+        tenantId: "prod-core",
+        revisionId: "rev-001",
+        title: "Provision initial cluster workloads",
+        actor: "operator@ark.local",
+        sourceIp: "10.0.1.5",
+        status: 1,
+        actions: [
+          {
+            actionType: 1,
+            badgeLabel: "CREATE VM",
+            targetKind: "VirtualMachine",
+            targetName: "vm-db-primary-01",
+            summary: "Created with 2 vCPU",
+            deltas: [{ field: "spec.vcpu", beforeValue: "", afterValue: "2" }],
+            stateLabel: "Applied",
+          },
+        ],
+        occurredAt: "2026-12-05T09:00:00Z",
+      },
+    ],
+  };
+}
+
+async function mountPhase5Mocks(browser: Browser, state: Phase5MockState) {
+  await browser.route(/^http:\/\/localhost:8080\/api\/v1\//, async (route) => {
+    await route.fulfill({
+      status: 200,
+      headers: CORS_HEADERS,
+      contentType: "application/json",
+      body: JSON.stringify({ authenticated: true, username: "operator@ark.local" }),
+    });
+  });
+
+  await browser.route(/^http:\/\/localhost:8080\/ark\.v1\./, async (route) => {
+    if (route.request.method === "OPTIONS") {
+      await route.fulfill({ status: 204, headers: CORS_HEADERS });
+      return;
+    }
+    const url = route.request.url;
+    let body: Record<string, unknown> = {};
+    const parseBody = () => {
+      if (route.request.postData) {
+        try {
+          return JSON.parse(route.request.postData) as Record<string, unknown>;
+        } catch {
+          const raw = route.request.postData;
+          const idx = raw.indexOf("{");
+          if (idx >= 0) {
+            try {
+              return JSON.parse(raw.slice(idx)) as Record<string, unknown>;
+            } catch {
+            }
+          }
+        }
+      }
+      return {};
+    };
+    body = parseBody();
+    const reqTenant = String(body.tenantId || "prod-core");
+
+    const ok = async (payload: unknown) => {
+      await route.fulfill({
+        status: 200,
+        headers: CORS_HEADERS,
+        contentType: "application/json",
+        body: JSON.stringify(payload),
+      });
+    };
+
+    const currentTopology = (tenantId: string) => {
+      const tenantVpcs = state.vpcs.filter((v) => String(v.tenantId || "prod-core") === tenantId);
+      const tenantSubnets = state.subnets.filter((s) => String(s.tenantId || "prod-core") === tenantId);
+      const tenantWorkloads = state.workloads.filter((w) => String(w.tenantId || "prod-core") === tenantId);
+      const defaultVpcId = String(tenantVpcs[0]?.id ?? "vpc-prod");
+      const defaultSubId = String(tenantSubnets[0]?.id ?? "sub-prod");
+      return {
+        nodes: [
+          ...tenantVpcs.map((v) => ({
+            id: String(v.id),
+            kind: "vpc",
+            label: String(v.name),
+            primaryAddr: String(v.cidrBlock),
+            secondaryAddr: "",
+            status: "synced",
+            metadata: {},
+          })),
+          ...tenantSubnets.map((s) => ({
+            id: String(s.id),
+            kind: "subnet",
+            label: String(s.name),
+            primaryAddr: String(s.cidrBlock),
+            secondaryAddr: `vlan-${s.vlanId}`,
+            status: "synced",
+            metadata: {},
+            relations: { vpcId: String(s.vpcId), subnetId: String(s.id) },
+          })),
+          ...tenantWorkloads.map((w) => {
+            const spec = w.spec as { nics?: Array<{ subnetId?: string; ipAddress?: string }> };
+            const nic = spec.nics?.[0];
+            return {
+              id: String(w.id),
+              kind: "vm",
+              label: String(w.name),
+              primaryAddr: nic?.ipAddress ?? "",
+              secondaryAddr: String(w.nodeName),
+              status: "running",
+              metadata: {},
+              relations: { vpcId: defaultVpcId, subnetId: nic?.subnetId ?? defaultSubId },
+            };
+          }),
+        ],
+        edges: tenantWorkloads.map((w) => {
+          const spec = w.spec as { nics?: Array<{ subnetId?: string; vlanId?: number }> };
+          const nic = spec.nics?.[0];
+          return {
+            id: `edge-${w.id}`,
+            sourceId: nic?.subnetId ?? defaultSubId,
+            targetId: String(w.id),
+            label: `eth0 -> ${nic?.subnetId ?? defaultSubId}`,
+            nicName: "eth0",
+            vlanId: nic?.vlanId ?? 20,
+          };
+        }),
+      };
+    };
+
+    if (url.endsWith("WorkloadService/ListWorkloads")) {
+      const delayMs = state.delayRefreshMsByTenant[reqTenant] ?? 0;
+      if (delayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
+      await ok({
+        workloads: state.workloads.filter((w) => String(w.tenantId || "prod-core") === reqTenant),
+      });
+      return;
+    }
+    if (url.endsWith("NetworkService/ListVpcs")) {
+      const reqTenant = String(body.tenantId || "prod-core");
+      await ok({
+        vpcs: state.vpcs.filter((v) => String(v.tenantId || "prod-core") === reqTenant),
+      });
+      return;
+    }
+    if (url.endsWith("NetworkService/ListSubnets")) {
+      const reqTenant = String(body.tenantId || "prod-core");
+      await ok({
+        subnets: state.subnets.filter((s) => String(s.tenantId || "prod-core") === reqTenant),
+      });
+      return;
+    }
+    if (url.endsWith("StorageService/ListStoragePools")) {
+      await ok({ pools: [] });
+      return;
+    }
+    if (url.endsWith("StorageService/ListVolumes")) {
+      await ok({ volumes: [] });
+      return;
+    }
+    if (url.endsWith("NodeService/ListNodes")) {
+      await ok({ nodes: state.nodes, singleNodeCluster: true });
+      return;
+    }
+    if (url.endsWith("ActivityService/ListActivities")) {
+      const delayMs = state.delayRefreshMsByTenant[reqTenant] ?? 0;
+      if (delayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
+      await ok({
+        events: state.activities.filter((a) => String(a.tenantId || "prod-core") === reqTenant),
+      });
+      return;
+    }
+    if (url.endsWith("PluginService/ListPlugins")) {
+      await ok({ plugins: [] });
+      return;
+    }
+    if (
+      url.endsWith("WorkloadService/WatchWorkloads") ||
+      url.endsWith("ActivityService/WatchActivities")
+    ) {
+      await route.fulfill({
+        status: 200,
+        headers: CORS_HEADERS,
+        contentType: "application/connect+json",
+        body: encodeConnectEndFrame(),
+      });
+      return;
+    }
+
+    if (url.endsWith("NetworkService/GetTopology")) {
+      const delayMs = state.delayGetTopologyMsByTenant[reqTenant] ?? 0;
+      if (delayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
+      await ok({ topology: currentTopology(reqTenant) });
+      return;
+    }
+    if (url.endsWith("NetworkService/WatchTopology")) {
+      const delayMs = state.delayGetTopologyMsByTenant[reqTenant] ?? 0;
+      if (delayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
+      const payload = Buffer.concat([
+        encodeConnectFrame({ topology: currentTopology(reqTenant) }),
+        encodeConnectEndFrame(),
+      ]);
+      await route.fulfill({
+        status: 200,
+        headers: CORS_HEADERS,
+        contentType: "application/connect+json",
+        body: payload,
+      });
+      return;
+    }
+    if (url.endsWith("NetworkDiagnosticsService/TracePacket")) {
+      await ok({
+        finalVerdict: 1,
+        summary: "tcp/5432 ALLOW via lr-vpc-prod (2 ACL hits)",
+        engineMode: "ovn-trace-live",
+        durationMs: 7,
+        hops: [
+          {
+            index: 1,
+            kind: 1,
+            datapathName: "vm-api-01",
+            nodeId: "wl-api-01",
+            direction: 2,
+            matchedRuleId: "acl-egress-01",
+            matchedFlow: "outport == ls_edge && tcp.dst == 5432 -> allow",
+            verdict: 1,
+            simulatedLatencyUs: 120,
+            detail: "Egress port check passed",
+          },
+          {
+            index: 2,
+            kind: 6,
+            datapathName: "vm-db-primary-01",
+            nodeId: "wl-vm-db-01",
+            direction: 1,
+            matchedRuleId: "acl-db-5432",
+            matchedFlow: "inport == ls_prod && tcp.dst == 5432 -> allow",
+            verdict: 1,
+            simulatedLatencyUs: 180,
+            detail: "Destination ACL allowed",
+          },
+        ],
+      });
+      return;
+    }
+    if (url.endsWith("PatchBayService/RewireWorkloadNic")) {
+      const delayMs = state.delayRewireMsByTenant[reqTenant] ?? 0;
+      if (delayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
+      state.lastRewirePayload = body;
+      state.rewireCalls.push(body);
+      const wlId = String(body.workloadId ?? "wl-api-01");
+      const nicName = String(body.nicName ?? "eth0");
+      const targetSub = String(body.targetSubnetId ?? "sub-prod");
+      const allocatedIp = reqTenant === "staging-edge" ? "10.30.1.88" : "10.20.1.88";
+      const wl = state.workloads.find((w) => w.id === wlId);
+      const stagedOnly = Boolean(body.dryRunOnly) || Number(body.mode) === 2;
+      if (stagedOnly) {
+        if (state.failNextStagedRewire) {
+          state.failNextStagedRewire = false;
+          await ok({
+            workload: wl,
+            allocatedIp: "",
+            validation: {
+              valid: false,
+              timing: { preflightUs: 90, dryRunMs: 3, reconcileMs: 0 },
+              results: [
+                {
+                  operationId: `op-rewire-${nicName}`,
+                  passed: false,
+                  stage: "DRY_RUN",
+                  field: "ip_address",
+                  errorCode: "IP_CONFLICT",
+                  errorMessage: "IP_CONFLICT: subnet address exhausted",
+                },
+              ],
+              executionOrderIds: [],
+              headRevisionId: state.headRev,
+            },
+          });
+          return;
+        }
+        await ok({
+          workload: wl,
+          allocatedIp,
+          stagedOperation: {
+            operationId: `op-rewire-${nicName}`,
+            action: 2,
+            kind: 1,
+            tenantId: reqTenant,
+            targetName: String(wl?.name ?? "vm-api-01"),
+            partialNicRewire: true,
+            patchUpdate: true,
+            spec: { nics: [{ nic_name: nicName, subnet_id: targetSub, ip_address: allocatedIp }] },
+          },
+          validation: {
+            valid: true,
+            timing: { preflightUs: 100, dryRunMs: 4, reconcileMs: 0 },
+            results: [
+              {
+                operationId: `op-rewire-${nicName}`,
+                passed: true,
+                stage: "DRY_RUN",
+                field: "",
+                errorCode: "",
+                errorMessage: "",
+              },
+            ],
+            executionOrderIds: [`op-rewire-${nicName}`],
+            headRevisionId: state.headRev,
+          },
+        });
+        return;
+      }
+      if (wl) {
+        const spec = wl.spec as { nics: Array<Record<string, unknown>> };
+        const idx = spec.nics.findIndex((n) => n.nicName === nicName);
+        if (idx >= 0) {
+          spec.nics[idx] = {
+            ...spec.nics[idx],
+            subnetId: targetSub,
+            ipAddress: allocatedIp,
+          };
+        }
+      }
+      state.rewired = true;
+      state.headRev = "rev-003";
+      await ok({
+        workload: wl,
+        allocatedIp,
+        receipt: { revision: { id: "rev-003", committedAt: "2026-12-05T09:10:00Z" } },
+      });
+      return;
+    }
+
+    if (url.endsWith("ActivityService/GetRevisionSnapshot")) {
+      const revId = String(body.revisionId ?? "rev-001");
+      if (revId === "rev-002" && state.delayRev002Ms > 0) {
+        await new Promise((resolve) => setTimeout(resolve, state.delayRev002Ms));
+      }
+      const isOld = revId === "rev-001";
+      await ok({
+        revisionId: revId,
+        headRevisionId: state.headRev,
+        title: isOld ? "Provision initial cluster workloads" : "Scale vm-db-primary-01",
+        actor: "operator@ark.local",
+        resources: [
+          {
+            kind: "VirtualMachine",
+            id: "wl-vm-db-01",
+            name: "vm-db-primary-01",
+            summary: isOld ? "2 vCPU · 8192 MiB" : "4 vCPU · 8192 MiB",
+            diffVsHead: isOld && !state.restored ? 2 : 1,
+            attributes: {},
+            deltasVsHead: isOld && !state.restored
+              ? [{ field: "spec.vcpu", beforeValue: "4", afterValue: "2" }]
+              : [],
+          },
+        ],
+      });
+      return;
+    }
+    if (url.endsWith("TimeMachineService/SimulateCherryPickRestore")) {
+      if (state.simulateCherryPickUnimplemented) {
+        await route.fulfill({
+          status: 404,
+          headers: CORS_HEADERS,
+          contentType: "application/json",
+          body: JSON.stringify({ code: "unimplemented", message: "TimeMachineService disabled" }),
+        });
+        return;
+      }
+      await ok({
+        impact: {
+          sourceRevisionId: String(body.sourceRevisionId ?? "rev-001"),
+          headRevisionId: state.headRev,
+          resourceKind: String(body.resourceKind ?? "VirtualMachine"),
+          targetName: String(body.targetName ?? "vm-db-primary-01"),
+          restoreAction: 2,
+          deltas: [{ field: "spec.vcpu", beforeValue: "4", afterValue: "2" }],
+          effects: ["Revert vm-db-primary-01 vCPU from 4 to 2 while preserving unrelated workloads"],
+          safeDryRunPassed: true,
+          conflictCode: "",
+          blockerReason: "",
+          timing: { preflightUs: 210, dryRunMs: 9, reconcileMs: 0 },
+        },
+      });
+      return;
+    }
+    if (url.endsWith("TimeMachineService/ExecuteCherryPickRestore")) {
+      const delayMs = state.delayExecuteRestoreMsByTenant[reqTenant] ?? 0;
+      if (delayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
+      state.restored = true;
+      state.headRev = "rev-004";
+      const target = state.workloads.find((w) => w.name === "vm-db-primary-01");
+      if (target) {
+        (target.spec as { vcpu: number }).vcpu = 2;
+      }
+      const ev = {
+        id: "act-cherry-01",
+        tenantId: "prod-core",
+        revisionId: "rev-004",
+        title: "Cherry-pick restore vm-db-primary-01 to rev-001",
+        actor: "operator@ark.local",
+        sourceIp: "10.0.1.5",
+        status: 1,
+        actions: [
+          {
+            actionType: 18,
+            badgeLabel: "CHERRY PICK",
+            targetKind: "VirtualMachine",
+            targetName: "vm-db-primary-01",
+            summary: "Restored vCPU to 2",
+            deltas: [{ field: "spec.vcpu", beforeValue: "4", afterValue: "2" }],
+            stateLabel: "Applied",
+          },
+        ],
+        occurredAt: "2026-12-05T09:15:00Z",
+      };
+      state.activities.unshift(ev);
+      await ok({
+        restoreEvent: ev,
+        receipt: { revision: { id: "rev-004", committedAt: "2026-12-05T09:15:00Z" }, activityId: ev.id },
+      });
+      return;
+    }
+
+    if (url.endsWith("IntentService/CompileIntent")) {
+      const reqTenant = String(body.tenantId || "prod-core");
+      const reqHeadRev = state.headRevByTenant[reqTenant] ?? state.headRev;
+      const prompt = String(body.prompt ?? "app-01");
+      const isSecondDraft = prompt.includes("app-02");
+      const target = isSecondDraft ? "app-02" : prompt.includes("app-01") ? "app-01" : "jev-vm-01";
+      const ghostId = isSecondDraft ? "ghost-e2e-002" : "ghost-e2e-001";
+      const opId = isSecondDraft ? "op-jev-2" : "op-jev-1";
+      const staticIP = isSecondDraft ? "10.20.1.78" : "10.20.1.77";
+      const digest = isSecondDraft ? "sha256:e2edigest002" : "sha256:e2edigest001";
+      const defaultSubnet = reqTenant === "staging-edge" ? "sub-staging" : "sub-prod";
+      await ok({
+        mode: 2,
+        comment: `Jev plan for ${target}`,
+        engineSource: 1,
+        modelId: "gemini-3.5-flash-lite",
+        fallbackReason: "",
+        operations: [
+          {
+            operationId: opId,
+            action: 1,
+            kind: 1,
+            tenantId: reqTenant,
+            targetName: target,
+            sourceGhostDraftId: ghostId,
+            spec: {
+              name: target,
+              vcpu: 4,
+              memory_mib: 8192,
+              image_ref: "registry.ark.internal/ubuntu-24.04:lts",
+              nics: [{ nic_name: "eth0", subnet_id: defaultSubnet, ip_address: staticIP }],
+            },
+          },
+        ],
+        ghostPreview: {
+          stagedOnly: true,
+          autoCommit: false,
+          requiresConfirmation: true,
+          decisionSummary: `Gemini planned ${target} (4 vCPU, 8 GiB) on ${defaultSubnet}`,
+          reasoningTags: ["gemini-decision"],
+          resourceDiffs: [],
+          ghostDraftId: ghostId,
+          operationsDigest: digest,
+          headRevisionId: reqHeadRev,
+        },
+        validation: {
+          valid: true,
+          timing: { preflightUs: 190, dryRunMs: 8, reconcileMs: 0 },
+          results: [
+            { operationId: opId, passed: true, stage: "DRY_RUN", field: "", errorCode: "", errorMessage: "" },
+          ],
+          executionOrderIds: [opId],
+          headRevisionId: reqHeadRev,
+          operationsDigest: digest,
+          ghostDraftId: ghostId,
+        },
+      });
+      return;
+    }
+
+    if (url.endsWith("TransactionService/ValidateTransaction")) {
+      const delayMs = state.delayNextValidateMs;
+      if (delayMs > 0) {
+        state.delayNextValidateMs = 0;
+      }
+      const failMsg = state.failNextValidateMessage;
+      if (failMsg) {
+        state.failNextValidateMessage = "";
+      }
+      if (delayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
+      if (failMsg) {
+        await route.fulfill({
+          status: 400,
+          headers: CORS_HEADERS,
+          contentType: "application/json",
+          body: JSON.stringify({ code: "invalid_argument", message: failMsg }),
+        });
+        return;
+      }
+      state.lastValidatePayload = body;
+      const ops = (body.operations as Array<Record<string, unknown>>) ?? [];
+      const reqTenant = String(ops[0]?.tenantId || "prod-core");
+      const reqHeadRev = state.headRevByTenant[reqTenant] ?? state.headRev;
+      const orderIds = ops.map((o) => String(o.operationId ?? ""));
+      const ghostDraftId = String(body.ghostDraftId ?? "");
+      await ok({
+        valid: true,
+        timing: { preflightUs: 240, dryRunMs: 12, reconcileMs: 0 },
+        executionOrderIds: orderIds.reverse(),
+        headRevisionId: reqHeadRev,
+        operationsDigest: ghostDraftId ? "sha256:revalidated" : "",
+        ghostDraftId,
+        results: ops.map((o) => ({
+          operationId: String(o.operationId ?? ""),
+          passed: true,
+          stage: "DRY_RUN",
+          field: "",
+          errorCode: "",
+          errorMessage: "",
+        })),
+      });
+      return;
+    }
+
+    if (url.endsWith("TransactionService/CommitTransaction")) {
+      const delayMs = state.delayNextCommitMs;
+      if (delayMs > 0) {
+        state.delayNextCommitMs = 0;
+      }
+      const failMsg = state.failNextCommitMessage;
+      if (failMsg) {
+        state.failNextCommitMessage = "";
+      }
+      if (delayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
+      if (failMsg) {
+        await route.fulfill({
+          status: 400,
+          headers: CORS_HEADERS,
+          contentType: "application/json",
+          body: JSON.stringify({ code: "aborted", message: failMsg }),
+        });
+        return;
+      }
+      state.lastCommitPayload = body;
+      const ops = (body.operations as Array<Record<string, unknown>>) ?? [];
+      const reqTenant = String(ops[0]?.tenantId || "prod-core");
+      const nextRev = reqTenant === "staging-edge" ? "rev-staging-02" : "rev-005";
+      for (const op of ops) {
+        const opTenant = String(op.tenantId || reqTenant);
+        const spec = (op.spec as Record<string, unknown>) ?? {};
+        if (Number(op.kind) === 4) {
+          state.subnets.push({
+            id: String(op.targetName),
+            tenantId: opTenant,
+            vpcId: String(spec.vpc_id ?? (opTenant === "staging-edge" ? "vpc-staging" : "vpc-prod")),
+            name: String(op.targetName),
+            cidrBlock: String(spec.cidr_block ?? "10.20.4.0/24"),
+            gatewayIp: String(spec.gateway_ip ?? "10.20.4.1"),
+            vlanId: Number(spec.vlan_id ?? 40),
+            mtu: 9000,
+            natOutgoing: true,
+            allocatedIps: 0,
+            totalIps: 253,
+            synced: true,
+          });
+        } else {
+          state.workloads.unshift({
+            id: `wl-${op.targetName}`,
+            tenantId: opTenant,
+            name: String(op.targetName),
+            kind: 1,
+            status: 2,
+            statusDetail: "Running",
+            nodeName: "ark-node-01",
+            spec: {
+              vcpu: Number(spec.vcpu ?? 4),
+              memoryMib: String(spec.memory_mib ?? 8192),
+              imageRef: "registry.ark.internal/ubuntu-24.04:lts",
+              gpuProfile: "",
+              nics: [
+                {
+                  nicName: "eth0",
+                  subnetId: opTenant === "staging-edge" ? "sub-staging" : "sub-prod",
+                  ipAddress: "10.20.1.77",
+                  vlanId: 20,
+                },
+              ],
+              volumes: [],
+              labels: {},
+            },
+            telemetry: { cpuPercent: 5, memoryUsedMib: "512", diskIops: "20", netRxBps: "100", netTxBps: "100" },
+            revision: { id: nextRev, committedAt: "2026-12-05T09:20:00Z" },
+            relations: {
+              vpcId: opTenant === "staging-edge" ? "vpc-staging" : "vpc-prod",
+              subnetId: opTenant === "staging-edge" ? "sub-staging" : "sub-prod",
+              nodeId: "ark-node-01",
+              volumeIds: [],
+            },
+          });
+        }
+      }
+      state.headRevByTenant[reqTenant] = nextRev;
+      if (reqTenant === "prod-core") {
+        state.headRev = nextRev;
+      }
+      const actId = reqTenant === "staging-edge" ? "act-commit-staging-02" : "act-commit-05";
+      const commitActivity = {
+        id: actId,
+        tenantId: reqTenant,
+        revisionId: nextRev,
+        title: String(body.comment ?? "Staged batch commit"),
+        actor: "operator@ark.local",
+        sourceIp: "10.0.1.5",
+        status: 1,
+        actions: [],
+        occurredAt: "2026-12-05T09:20:00Z",
+      };
+      state.activities.unshift(commitActivity);
+      await ok({
+        receipt: { revision: { id: nextRev, committedAt: "2026-12-05T09:20:00Z" }, activityId: actId },
+        activity: commitActivity,
+      });
+      return;
+    }
+
+    await ok({});
+  });
+}
+
+describe("Ark Phase 5 Draft Cart & Patch-Bay Console", () => {
+  let state: Phase5MockState;
+
+  beforeEach(async ({ app, browser }) => {
+    state = createPhase5State();
+    await mountPhase5Mocks(browser, state);
+    await app.open("/");
+  });
+
+  test("stages multi-resource ops to Draft Cart and commits atomic batch", async ({ screen }) => {
+    await screen.getByTestId("tx-mode-toggle").tap();
+    await screen.getByRole("button", "New Workload").tap();
+    await screen.getByLabel("Workload Name").fill("vm-staged-01");
+    await screen.getByLabel("Static IP").fill("10.20.1.55");
+    await screen.getByRole("button", "Stage to Draft Cart").tap();
+    await screen.getByTestId("draft-cart-drawer").waitFor();
+
+    await screen.getByTestId("draft-validate-btn").tap();
+    await screen.getByTestId("draft-validation-status").waitFor();
+    await screen.getByTestId("draft-commit-btn").tap();
+
+    await expect(screen.getByRole("cell", "vm-staged-01")).toBeVisible();
+    await expect(screen.getByTestId("sync-status-pill")).toContainText("rev-005");
+  });
+
+  test("renders Spatial Patch-Bay stream, traces packets, and rewires NICs", async ({ screen }) => {
+    await screen.getByRole("button", { name: /Networks/ }).tap();
+    await screen.getByTestId("networks-tab-patchbay").tap();
+    await screen.getByTestId("topo-node-wl-api-01").waitFor();
+
+    await screen.getByTestId("run-trace-btn").tap();
+    await screen.getByTestId("trace-result-card").waitFor();
+    await screen.getByTestId("patchbay-rewire-workload").selectOption({ value: "wl-api-01" });
+    await screen.getByTestId("patchbay-rewire-subnet").selectOption({ value: "sub-prod" });
+    await screen.getByTestId("patchbay-rewire-btn").tap();
+    await screen.getByTestId("patchbay-rewire-feedback").waitFor();
+
+    await expect(screen.getByTestId("trace-result-card")).toContainText("ALLOW");
+    await expect(screen.getByTestId("patchbay-rewire-feedback")).toContainText("10.20.1.88");
+  });
+
+  test("scrubs Visual Time-Machine slider and executes cherry-pick restore without raw Git/YAML", async ({ screen }) => {
+    await screen.getByRole("button", "Audit History").tap();
+    await screen.getByTestId("audit-tab-timemachine").tap();
+    const slider = screen.getByTestId("timemachine-slider");
+    await slider.fill("0");
+    await screen.getByTestId("cherrypick-sim-vm-db-primary-01").waitFor();
+
+    await screen.getByTestId("cherrypick-sim-vm-db-primary-01").tap();
+    await screen.getByTestId("cherrypick-impact-panel").waitFor();
+    await screen.getByTestId("cherrypick-exec-btn").tap();
+
+    const panel = screen.getByTestId("timemachine-panel");
+    await expect(panel).not.toContainText("apiVersion:");
+    await expect(panel).not.toContainText("git ");
+    await expect(screen.getByTestId("sync-status-pill")).toContainText("rev-004");
+  });
+
+  test("enforces Zero-Green Electric Violet palette with zero green styles", async ({ browser, screen }) => {
+    await screen.getByTestId("sync-status-pill").waitFor();
+
+    const greenNodes = await browser.evaluate(() => {
+      const violations: string[] = [];
+      const checkColor = (color: string) => {
+        const m = color.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
+        if (!m) return false;
+        const r = Number(m[1]);
+        const g = Number(m[2]);
+        const b = Number(m[3]);
+        return g > 140 && g > r + 25 && g > b + 20;
+      };
+      document.querySelectorAll("*").forEach((el) => {
+        const st = window.getComputedStyle(el);
+        if (checkColor(st.color) || checkColor(st.backgroundColor) || checkColor(st.borderColor)) {
+          violations.push(el.tagName);
+        }
+      });
+      return violations;
+    });
+
+    await expect(greenNodes).toHaveLength(0);
+  });
+
+  test("ignores delayed stale Time-Machine responses after rapid scrub", async ({ screen }) => {
+    state.delayRev002Ms = 350;
+    await screen.getByRole("button", "Audit History").tap();
+    await screen.getByTestId("audit-tab-timemachine").tap();
+    const slider = screen.getByTestId("timemachine-slider");
+    await slider.fill("0");
+    await screen.getByTestId("cherrypick-sim-vm-db-primary-01").waitFor();
+
+    await new Promise((resolve) => setTimeout(resolve, 450));
+    await expect(screen.getByTestId("snapshot-resource-vm-db-primary-01")).toContainText("MODIFIED SINCE");
+
+    await screen.getByTestId("cherrypick-sim-vm-db-primary-01").tap();
+    await screen.getByTestId("cherrypick-impact-panel").waitFor();
+    await expect(screen.getByTestId("cherrypick-exec-btn")).toBeEnabled();
+
+    await slider.fill("1");
+    await expect(screen.getByTestId("cherrypick-exec-btn")).toHaveCount(0);
+  });
+
+  test("rewires selected secondary NIC eth1 and refuses invalid staged rewire", async ({ screen }) => {
+    await screen.getByRole("button", { name: /Networks/ }).tap();
+    await screen.getByTestId("networks-tab-patchbay").tap();
+    await screen.getByTestId("nic-handle-wl-api-01-eth0").waitFor();
+    await screen.getByTestId("nic-handle-wl-api-01-eth1").waitFor();
+
+    await screen.getByTestId("patchbay-rewire-workload").selectOption({ value: "wl-api-01" });
+    await screen.getByTestId("patchbay-rewire-nic").selectOption({ value: "eth1" });
+    await screen.getByTestId("patchbay-rewire-subnet").selectOption({ value: "sub-prod" });
+    await screen.getByTestId("patchbay-rewire-btn").tap();
+    await screen.getByTestId("patchbay-rewire-feedback").waitFor();
+    await expect(state.lastRewirePayload?.nicName).toBe("eth1");
+
+    await screen.getByTestId("tx-mode-toggle").tap();
+    state.failNextStagedRewire = true;
+    await screen.getByTestId("patchbay-rewire-nic").selectOption({ value: "eth0" });
+    await screen.getByTestId("patchbay-rewire-btn").tap();
+    await expect(screen.getByTestId("patchbay-rewire-feedback")).toContainText("IP_CONFLICT");
+    await expect(screen.getByTestId("draft-cart-drawer")).toHaveCount(0);
+  });
+
+  test("preserves ops queued while a batch commit is in flight", async ({ screen }) => {
+    await screen.getByTestId("tx-mode-toggle").tap();
+    await screen.getByRole("button", "New Workload").tap();
+    await screen.getByLabel("Workload Name").fill("vm-first-batch");
+    await screen.getByLabel("Static IP").fill("10.20.1.61");
+    await screen.getByRole("button", "Stage to Draft Cart").tap();
+    await screen.getByTestId("draft-op-vm-first-batch").waitFor();
+
+    await screen.getByTestId("draft-validate-btn").tap();
+    await screen.getByTestId("draft-validation-status").waitFor();
+
+    state.delayNextCommitMs = 600;
+    await screen.getByTestId("draft-commit-btn").tap();
+
+    await screen.getByRole("button", "Close Draft Cart").tap();
+    await screen.getByRole("button", "New Workload").tap();
+    await screen.getByLabel("Workload Name").fill("vm-queued-inflight");
+    await screen.getByLabel("Static IP").fill("10.20.1.62");
+    await screen.getByRole("button", "Stage to Draft Cart").tap();
+
+    await new Promise((resolve) => setTimeout(resolve, 750));
+    await expect(screen.getByTestId("draft-cart-drawer")).toBeVisible();
+    await expect(screen.getByTestId("draft-op-vm-queued-inflight")).toBeVisible();
+    await expect(screen.getByTestId("draft-op-vm-first-batch")).toHaveCount(0);
+    await expect(screen.getByTestId("draft-commit-btn")).toBeDisabled();
+  });
+
+  test("isolates Draft Cart state per tenant across tenant switches", async ({ screen }) => {
+    await screen.getByTestId("tx-mode-toggle").tap();
+    await screen.getByRole("button", "New Workload").tap();
+    await screen.getByLabel("Workload Name").fill("vm-prod-only");
+    await screen.getByLabel("Static IP").fill("10.20.1.77");
+    await screen.getByRole("button", "Stage to Draft Cart").tap();
+    await screen.getByTestId("draft-op-vm-prod-only").waitFor();
+    await expect(screen.getByTestId("draft-cart-trigger")).toContainText("Draft Cart (1)");
+    await screen.getByRole("button", "Close Draft Cart").tap();
+
+    await screen.getByLabel("Active Tenant").selectOption({ value: "staging-edge" });
+    await expect(screen.getByTestId("draft-cart-trigger")).toContainText("Draft Cart (0)");
+    await screen.getByRole("cell", "vm-staging-base").waitFor();
+
+    await screen.getByTestId("draft-cart-trigger").tap();
+    await expect(screen.getByTestId("draft-cart-drawer")).toContainText("tenant: staging-edge");
+    await expect(screen.getByTestId("draft-op-vm-prod-only")).toHaveCount(0);
+    await screen.getByRole("button", "Close Draft Cart").tap();
+
+    await screen.getByRole("button", "New Workload").tap();
+    await screen.getByLabel("Workload Name").fill("vm-stage-only");
+    await screen.getByLabel("Static IP").fill("10.30.1.50");
+    await screen.getByRole("button", "Stage to Draft Cart").tap();
+    await screen.getByTestId("draft-op-vm-stage-only").waitFor();
+    await expect(screen.getByTestId("draft-cart-trigger")).toContainText("Draft Cart (1)");
+
+    await screen.getByTestId("draft-validate-btn").tap();
+    await screen.getByTestId("draft-validation-status").waitFor();
+    const stageValOps = (state.lastValidatePayload?.operations as Array<Record<string, unknown>>) ?? [];
+    await expect(stageValOps).toHaveLength(1);
+    await expect(stageValOps[0]?.tenantId).toBe("staging-edge");
+    await screen.getByRole("button", "Close Draft Cart").tap();
+
+    await screen.getByLabel("Active Tenant").selectOption({ value: "prod-core" });
+    await expect(screen.getByTestId("draft-cart-trigger")).toContainText("Draft Cart (1)");
+    await screen.getByTestId("draft-cart-trigger").tap();
+    await expect(screen.getByTestId("draft-cart-drawer")).toContainText("tenant: prod-core");
+    await expect(screen.getByTestId("draft-op-vm-prod-only")).toBeVisible();
+    await expect(screen.getByTestId("draft-op-vm-stage-only")).toHaveCount(0);
+
+    await screen.getByTestId("draft-validate-btn").tap();
+    await screen.getByTestId("draft-validation-status").waitFor();
+    await screen.getByTestId("draft-commit-btn").tap();
+    await expect(screen.getByRole("cell", "vm-prod-only")).toBeVisible();
+
+    const prodCommitOps = (state.lastCommitPayload?.operations as Array<Record<string, unknown>>) ?? [];
+    await expect(prodCommitOps).toHaveLength(1);
+    await expect(prodCommitOps[0]?.tenantId).toBe("prod-core");
+    await expect(state.lastCommitPayload?.expectedHeadRevisionId).toBe("rev-002");
+
+    await screen.getByLabel("Active Tenant").selectOption({ value: "staging-edge" });
+    await expect(screen.getByTestId("draft-cart-trigger")).toContainText("Draft Cart (1)");
+    await screen.getByTestId("draft-cart-trigger").tap();
+    await expect(screen.getByTestId("draft-op-vm-stage-only")).toBeVisible();
+    await screen.getByTestId("draft-commit-btn").tap();
+    await expect(screen.getByRole("cell", "vm-stage-only")).toBeVisible();
+
+    const stageCommitOps = (state.lastCommitPayload?.operations as Array<Record<string, unknown>>) ?? [];
+    await expect(stageCommitOps).toHaveLength(1);
+    await expect(stageCommitOps[0]?.tenantId).toBe("staging-edge");
+    await expect(state.lastCommitPayload?.expectedHeadRevisionId).toBe("rev-staging-01");
+  });
+
+  test("preserves same-NIC rewire queued while commit is in flight", async ({ screen }) => {
+    await screen.getByTestId("tx-mode-toggle").tap();
+    await screen.getByRole("button", { name: /Networks/ }).tap();
+    await screen.getByTestId("networks-tab-patchbay").tap();
+    await screen.getByTestId("topo-node-wl-api-01").waitFor();
+
+    await screen.getByTestId("patchbay-rewire-workload").selectOption({ value: "wl-api-01" });
+    await screen.getByTestId("patchbay-rewire-nic").selectOption({ value: "eth0" });
+    await screen.getByTestId("patchbay-rewire-subnet").selectOption({ value: "sub-prod" });
+    await screen.getByTestId("patchbay-rewire-btn").tap();
+
+    await screen.getByTestId("draft-op-vm-api-01").waitFor();
+    await screen.getByTestId("draft-validate-btn").tap();
+    await screen.getByTestId("draft-validation-status").waitFor();
+
+    state.delayNextCommitMs = 700;
+    await screen.getByTestId("draft-commit-btn").tap();
+
+    await screen.getByRole("button", "Close Draft Cart").tap();
+    await screen.getByTestId("patchbay-rewire-workload").selectOption({ value: "wl-api-01" });
+    await screen.getByTestId("patchbay-rewire-nic").selectOption({ value: "eth0" });
+    await screen.getByTestId("patchbay-rewire-subnet").selectOption({ value: "sub-edge" });
+    await screen.getByTestId("patchbay-rewire-btn").tap();
+
+    await new Promise((resolve) => setTimeout(resolve, 850));
+    await expect(screen.getByTestId("draft-cart-drawer")).toBeVisible();
+    await expect(screen.getByTestId("draft-cart-trigger")).toContainText("Draft Cart (1)");
+    await expect(screen.getByTestId("draft-op-vm-api-01")).toBeVisible();
+    await expect(screen.getByTestId("draft-commit-btn")).toBeDisabled();
+
+    await screen.getByTestId("draft-validate-btn").tap();
+    await screen.getByTestId("draft-validation-status").waitFor();
+    await screen.getByTestId("draft-commit-btn").tap();
+    await expect(screen.getByTestId("draft-cart-drawer")).toHaveCount(0);
+
+    const ops2 = (state.lastCommitPayload?.operations as Array<Record<string, unknown>>) ?? [];
+    await expect(ops2).toHaveLength(1);
+    const nics2 = ((ops2[0]?.spec as Record<string, unknown>)?.nics as Array<Record<string, unknown>>) ?? [];
+    await expect(nics2[0]?.subnet_id).toBe("sub-edge");
+  });
+
+  test("clears Patch-Bay state immediately on tenant switch and ignores delayed cross-tenant responses", async ({ screen }) => {
+    await screen.getByRole("button", { name: /Networks/ }).tap();
+    await screen.getByTestId("networks-tab-patchbay").tap();
+    await screen.getByTestId("topo-node-wl-api-01").waitFor();
+
+    await screen.getByTestId("run-trace-btn").tap();
+    await screen.getByTestId("trace-result-card").waitFor();
+
+    state.delayRewireMsByTenant["prod-core"] = 1600;
+    state.delayGetTopologyMsByTenant["staging-edge"] = 1200;
+
+    await screen.getByTestId("patchbay-rewire-workload").selectOption({ value: "wl-api-01" });
+    await screen.getByTestId("patchbay-rewire-subnet").selectOption({ value: "sub-prod" });
+    await screen.getByTestId("patchbay-rewire-btn").tap();
+
+    await screen.getByLabel("Active Tenant").selectOption({ value: "staging-edge" });
+
+    await expect(screen.getByTestId("patchbay-rewire-btn")).toBeDisabled();
+    await expect(screen.getByTestId("topo-node-wl-api-01")).toHaveCount(0);
+    await expect(screen.getByTestId("trace-result-card")).toHaveCount(0);
+
+    await screen.getByTestId("topo-node-wl-staging-01").waitFor();
+    await new Promise((resolve) => setTimeout(resolve, 500));
+
+    await expect(screen.getByTestId("topo-node-wl-api-01")).toHaveCount(0);
+    await expect(screen.getByTestId("topo-node-wl-staging-01")).toBeVisible();
+    await expect(screen.getByTestId("patchbay-rewire-feedback")).toHaveCount(0);
+
+    await screen.getByTestId("patchbay-rewire-workload").selectOption({ value: "wl-staging-01" });
+    await screen.getByTestId("patchbay-rewire-subnet").selectOption({ value: "sub-staging" });
+    await expect(screen.getByTestId("patchbay-rewire-btn")).toBeEnabled();
+    await screen.getByTestId("patchbay-rewire-btn").tap();
+    await screen.getByTestId("patchbay-rewire-feedback").waitFor();
+
+    await expect(screen.getByTestId("patchbay-rewire-feedback")).toContainText("10.30.1.88");
+    const lastCall = state.rewireCalls[state.rewireCalls.length - 1];
+    await expect(lastCall?.tenantId).toBe("staging-edge");
+    await expect(lastCall?.workloadId).toBe("wl-staging-01");
+    await expect(lastCall?.targetSubnetId).toBe("sub-staging");
+  });
+
+  test("disables Time-Machine restore with explicit notice when backend returns Unimplemented", async ({ screen }) => {
+    state.simulateCherryPickUnimplemented = true;
+    await screen.getByRole("button", "Audit History").tap();
+    await screen.getByTestId("audit-tab-timemachine").tap();
+    const slider = screen.getByTestId("timemachine-slider");
+    await slider.fill("0");
+    await screen.getByTestId("cherrypick-sim-vm-db-primary-01").waitFor();
+
+    await screen.getByTestId("cherrypick-sim-vm-db-primary-01").tap();
+    await screen.getByTestId("timemachine-unavailable-banner").waitFor();
+
+    await expect(screen.getByTestId("cherrypick-sim-vm-db-primary-01")).toBeDisabled();
+    await expect(screen.getByTestId("cherrypick-exec-btn")).toHaveCount(0);
+  });
+
+  test("ignores delayed Time-Machine restore receipt after closing modal and switching tenant", async ({ screen }) => {
+    await screen.getByRole("button", "Audit History").tap();
+    await screen.getByTestId("audit-tab-timemachine").tap();
+    const slider = screen.getByTestId("timemachine-slider");
+    await slider.fill("0");
+    await screen.getByTestId("cherrypick-sim-vm-db-primary-01").waitFor();
+
+    await screen.getByTestId("cherrypick-sim-vm-db-primary-01").tap();
+    await screen.getByTestId("cherrypick-impact-panel").waitFor();
+
+    state.delayExecuteRestoreMsByTenant["prod-core"] = 450;
+    state.delayRefreshMsByTenant["staging-edge"] = 1400;
+
+    await screen.getByTestId("cherrypick-exec-btn").tap();
+    await screen.getByLabel("Close Audit History").tap();
+    await screen.getByLabel("Active Tenant").selectOption({ value: "staging-edge" });
+
+    await new Promise((resolve) => setTimeout(resolve, 750));
+    await expect(screen.getByTestId("sync-status-pill")).not.toContainText("rev-004");
+
+    await new Promise((resolve) => setTimeout(resolve, 900));
+    await expect(screen.getByTestId("sync-status-pill")).not.toContainText("rev-004");
+    await expect(screen.getByTestId("sync-status-pill")).toContainText("rev-st");
+
+    await screen.getByRole("button", "Audit History").tap();
+    await expect(screen.getByRole("dialog")).not.toContainText("rev-004");
+  });
+
+  test("ignores delayed Draft Cart commit receipt and error after closing drawer and switching tenant", async ({ screen }) => {
+    await screen.getByTestId("tx-mode-toggle").tap();
+    await screen.getByRole("button", "New Workload").tap();
+    await screen.getByLabel("Workload Name").fill("vm-delayed-prod");
+    await screen.getByRole("button", "Stage to Draft Cart").tap();
+
+    await screen.getByTestId("draft-op-vm-delayed-prod").waitFor();
+    await screen.getByTestId("draft-validate-btn").tap();
+    await screen.getByTestId("draft-validation-status").waitFor();
+
+    state.delayNextCommitMs = 450;
+    state.delayRefreshMsByTenant["staging-edge"] = 1400;
+
+    await screen.getByTestId("draft-commit-btn").tap();
+    await screen.getByRole("button", "Close Draft Cart").tap();
+    await screen.getByLabel("Active Tenant").selectOption({ value: "staging-edge" });
+
+    await new Promise((resolve) => setTimeout(resolve, 750));
+    await expect(screen.getByTestId("sync-status-pill")).not.toContainText("rev-005");
+
+    await new Promise((resolve) => setTimeout(resolve, 900));
+    await expect(screen.getByTestId("sync-status-pill")).not.toContainText("rev-005");
+    await expect(screen.getByTestId("sync-status-pill")).toContainText("rev-st");
+
+    await screen.getByRole("button", "Audit History").tap();
+    await expect(screen.getByRole("dialog")).not.toContainText("rev-005");
+    await screen.getByLabel("Close Audit History").tap();
+
+    await screen.getByLabel("Active Tenant").selectOption({ value: "prod-core" });
+    await screen.getByRole("button", "New Workload").tap();
+    await screen.getByLabel("Workload Name").fill("vm-fail-prod");
+    await screen.getByRole("button", "Stage to Draft Cart").tap();
+    await screen.getByTestId("draft-validate-btn").tap();
+    await screen.getByTestId("draft-validation-status").waitFor();
+
+    state.delayRefreshMsByTenant["staging-edge"] = 0;
+    state.delayNextCommitMs = 450;
+    state.failNextCommitMessage = "Simulated delayed prod-core commit error";
+
+    await screen.getByTestId("draft-commit-btn").tap();
+    await screen.getByRole("button", "Close Draft Cart").tap();
+    await screen.getByLabel("Active Tenant").selectOption({ value: "staging-edge" });
+
+    await screen.getByRole("button", "New Workload").tap();
+    await screen.getByLabel("Workload Name").fill("vm-clean-stage");
+    await screen.getByRole("button", "Stage to Draft Cart").tap();
+    await screen.getByTestId("draft-op-vm-clean-stage").waitFor();
+    await new Promise((resolve) => setTimeout(resolve, 650));
+
+    await expect(screen.getByTestId("draft-cart-drawer")).not.toContainText("Simulated delayed prod-core commit error");
+  });
+
+  test("ignores delayed CreateWorkloadDrawer blur validation and immediate commit failure across open-drawer tenant switch", async ({ screen }) => {
+    await screen.getByRole("button", "New Workload").tap();
+    await screen.getByTestId("create-workload-drawer").waitFor();
+    await screen.getByLabel("Workload Name").fill("vm-imm-fail");
+    await screen.getByLabel("Static IP").fill("10.20.1.91");
+
+    state.delayNextValidateMs = 500;
+    state.failNextValidateMessage = "Simulated delayed blur dry-run failure";
+    await screen.getByLabel("vCPU Cores").tap();
+    await screen.getByLabel("Active Tenant").selectOption({ value: "staging-edge" });
+
+    await expect(screen.getByTestId("workload-validation-banner")).toContainText(
+      "Blur any field to run 3-Stage Defense Dry-Run."
+    );
+    await screen.getByLabel("Workload Name").fill("vm-stage-clean");
+
+    await new Promise((resolve) => setTimeout(resolve, 650));
+    await expect(screen.getByTestId("create-workload-drawer")).toBeVisible();
+    await expect(screen.getByTestId("workload-validation-banner")).not.toContainText(
+      "Simulated delayed blur dry-run failure"
+    );
+    await expect(screen.getByLabel("Workload Name")).toHaveValue("vm-stage-clean");
+
+    await screen.getByLabel("Active Tenant").selectOption({ value: "prod-core" });
+    await screen.getByLabel("Workload Name").fill("vm-imm-fail-commit");
+    await screen.getByLabel("Static IP").fill("10.20.1.92");
+
+    state.delayNextCommitMs = 500;
+    state.failNextCommitMessage = "Simulated delayed immediate commit error";
+    await screen.getByRole("button", "Commit & Deploy").tap();
+    await screen.getByLabel("Active Tenant").selectOption({ value: "staging-edge" });
+    await screen.getByLabel("Workload Name").fill("vm-stage-kept");
+
+    await new Promise((resolve) => setTimeout(resolve, 650));
+    await expect(screen.getByTestId("create-workload-drawer")).toBeVisible();
+    await expect(screen.getByTestId("create-workload-submit-error")).toHaveCount(0);
+    await expect(screen.getByTestId("create-workload-drawer")).not.toContainText(
+      "Simulated delayed immediate commit error"
+    );
+    await expect(screen.getByLabel("Workload Name")).toHaveValue("vm-stage-kept");
+  });
+
+  test("ignores delayed CreateWorkloadDrawer immediate commit success receipt across open-drawer tenant switch", async ({ screen }) => {
+    await screen.getByRole("button", "New Workload").tap();
+    await screen.getByTestId("create-workload-drawer").waitFor();
+    await screen.getByLabel("Workload Name").fill("vm-imm-ok");
+    await screen.getByLabel("Static IP").fill("10.20.1.93");
+
+    state.delayNextCommitMs = 500;
+    state.delayRefreshMsByTenant["staging-edge"] = 0;
+    await screen.getByRole("button", "Commit & Deploy").tap();
+    await screen.getByLabel("Active Tenant").selectOption({ value: "staging-edge" });
+    await screen.getByLabel("Workload Name").fill("vm-stage-open");
+
+    await new Promise((resolve) => setTimeout(resolve, 650));
+    await expect(screen.getByTestId("create-workload-drawer")).toBeVisible();
+    await expect(screen.getByLabel("Workload Name")).toHaveValue("vm-stage-open");
+    await expect(screen.getByTestId("sync-status-pill")).not.toContainText("rev-005");
+    await expect(screen.getByTestId("sync-status-pill")).toContainText("rev-st");
+    await expect(screen.getByRole("cell", "vm-imm-ok")).toHaveCount(0);
+  });
+});
