@@ -1,6 +1,6 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
-import { Check, Layers, ShieldAlert, Trash2, X } from "lucide-react";
-import { TransactionMode } from "@ark/proto/ark/v1/transaction_pb";
+import { Check, Layers, ShieldAlert, Sparkles, Trash2, X } from "lucide-react";
+import { DecisionEngineSource, TransactionMode } from "@ark/proto/ark/v1/transaction_pb";
 import { useClusterStore } from "../store/clusterStore";
 import { useTransactionStore } from "../store/transactionStore";
 import { operationActionLabel, resourceKindLabel } from "../utils/format";
@@ -28,6 +28,8 @@ export function DraftCartDrawer() {
   const lastValidation = useTransactionStore((s) => s.lastValidation);
   const expectedHeadRevisionId = useTransactionStore((s) => s.expectedHeadRevisionId);
   const executionOrderIds = useTransactionStore((s) => s.executionOrderIds);
+  const activeGhostDraft = useTransactionStore((s) => s.activeGhostDraft);
+  const setGhostConfirmed = useTransactionStore((s) => s.setGhostConfirmed);
   const storeError = useTransactionStore((s) => s.lastError);
 
   const headingId = useId();
@@ -56,12 +58,21 @@ export function DraftCartDrawer() {
     const opTenant = op.tenantId?.trim();
     return Boolean(opTenant && opTenant !== activeTenant);
   });
+  const hasGhostOrigin =
+    Boolean(activeGhostDraft) || draftQueue.some((op) => Boolean(op.sourceGhostDraftId));
   const validationCurrent =
     !hasCrossTenantOp &&
     Boolean(lastValidation?.valid) &&
     validatedCartVersion === cartVersion &&
     Boolean(expectedHeadRevisionId) &&
     validatedTenantId === activeTenant;
+  const ghostReady =
+    !hasGhostOrigin ||
+    Boolean(
+      activeGhostDraft?.ghostDraftId &&
+        !activeGhostDraft.needsRevalidation &&
+        activeGhostDraft.ghostConfirmed
+    );
 
   const handleValidate = async () => {
     if (draftQueue.length === 0) return;
@@ -102,6 +113,14 @@ export function DraftCartDrawer() {
       setSubmitError("Run Validate Draft on the current batch before committing.");
       return;
     }
+    if (!ghostReady) {
+      setSubmitError(
+        activeGhostDraft?.needsRevalidation
+          ? "Re-run Validate Draft and confirm the modified Ghost Blueprint before committing."
+          : "Confirm the AI Ghost Blueprint lock before committing."
+      );
+      return;
+    }
     setSubmitError(null);
     const entriesToCommit = draftEntries;
     const opsToCommit = entriesToCommit.map((entry) => entry.operation);
@@ -114,6 +133,8 @@ export function DraftCartDrawer() {
           mode: TransactionMode.STAGED,
           tenantId: requestTenant,
           expectedHeadRevisionId,
+          ghostDraftId: activeGhostDraft?.ghostDraftId ?? "",
+          ghostConfirmed: Boolean(activeGhostDraft?.ghostConfirmed),
           fromDraftQueue: true,
           submittedLocalIds,
         }
@@ -144,7 +165,8 @@ export function DraftCartDrawer() {
     validating ||
     draftQueue.length === 0 ||
     hasCrossTenantOp ||
-    !validationCurrent;
+    !validationCurrent ||
+    !ghostReady;
 
   return (
     <div
@@ -176,6 +198,58 @@ export function DraftCartDrawer() {
       </div>
 
       <div className="flex flex-1 flex-col gap-3 overflow-y-auto p-4">
+        {activeGhostDraft ? (
+          <div
+            data-testid="ghost-safety-card"
+            className="rounded-[4px] border border-dashed border-[#e879f9] bg-[#e879f9]/10 p-3 text-[12px]"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 font-semibold text-[#e879f9]">
+                <Sparkles className="h-3.5 w-3.5" />
+                <span>
+                  {activeGhostDraft.engineSource === DecisionEngineSource.GEMINI
+                    ? "Gemini Decision"
+                    : "Deterministic Fallback"}
+                </span>
+              </span>
+              <span className="mono-telemetry rounded-[4px] border border-[#e879f9]/40 bg-[#09090b] px-1.5 py-0.5 text-[10px] text-[#e879f9]">
+                STAGED ONLY · NO AUTO-COMMIT
+              </span>
+            </div>
+            <div className="mono-telemetry mt-1 text-[11px] text-[#a1a1aa]">
+              model: {activeGhostDraft.modelId || "deterministic-v1"} · draft:{" "}
+              {activeGhostDraft.ghostDraftId.slice(0, 14)}
+            </div>
+            <p className="mt-1.5 text-[12px] text-[#fafafa]">
+              {activeGhostDraft.decisionSummary}
+            </p>
+            {activeGhostDraft.needsRevalidation ? (
+              <p
+                data-testid="ghost-revalidation-banner"
+                className="mono-telemetry mt-2 text-[11px] text-[#fbbf24]"
+              >
+                Re-run Validate Draft to approve modified Ghost Blueprint
+              </p>
+            ) : null}
+            <label className="mt-2.5 flex cursor-pointer items-center gap-2 rounded-[4px] border border-[#27272a] bg-[#09090b] px-2.5 py-2 text-[11px] text-[#fafafa]">
+              <input
+                type="checkbox"
+                data-testid="ghost-confirm-checkbox"
+                disabled={
+                  !activeGhostDraft.ghostDraftId ||
+                  activeGhostDraft.needsRevalidation ||
+                  !validationCurrent
+                }
+                checked={activeGhostDraft.ghostConfirmed}
+                onChange={(e) => setGhostConfirmed(e.target.checked)}
+              />
+              <span>
+                I inspected this AI Ghost Blueprint and approve staged deployment
+              </span>
+            </label>
+          </div>
+        ) : null}
+
         <div>
           <label
             htmlFor="draft-batch-comment"
@@ -204,7 +278,7 @@ export function DraftCartDrawer() {
 
         {orderedEntries.length === 0 ? (
           <div className="rounded-[4px] border border-[#27272a] bg-[#09090b] px-3 py-8 text-center text-[12px] text-[#71717a]">
-            Draft Cart is empty. Switch header mode to STAGED to queue changes.
+            Draft Cart is empty. Switch header mode to STAGED or compile via Jev AI.
           </div>
         ) : (
           <ul data-testid="draft-op-list" className="space-y-2">
