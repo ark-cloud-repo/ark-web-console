@@ -1,4 +1,4 @@
-import { useEffect, useId, useState, type FormEvent } from "react";
+import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { Camera, Plus, Trash2, X } from "lucide-react";
 import { VolumeAccessMode } from "@ark/proto/ark/v1/storage_pb";
 import { OperationAction, ResourceKind } from "@ark/proto/ark/v1/transaction_pb";
@@ -69,6 +69,20 @@ export function StorageView() {
   const volTableId = useId();
   const snapTableId = useId();
   const drawerHeadingId = useId();
+  const validationSeqRef = useRef(0);
+  const submitSeqRef = useRef(0);
+  const actionSeqRef = useRef(0);
+
+  useEffect(() => {
+    validationSeqRef.current += 1;
+    submitSeqRef.current += 1;
+    setValidationNote(null);
+  }, [createVolumeOpen, activeTenant]);
+
+  useEffect(() => {
+    actionSeqRef.current += 1;
+    setActionError(null);
+  }, [activeTenant]);
 
   const backendFilters = [
     "All",
@@ -99,11 +113,11 @@ export function StorageView() {
     }
   }, [matchingPools, storagePools, poolName]);
 
-  const buildVolumeOp = () =>
+  const buildVolumeOp = (tenantOverride?: string) =>
     buildTransactionOperation({
       action: OperationAction.CREATE,
       kind: ResourceKind.VOLUME,
-      tenantId: activeTenant,
+      tenantId: tenantOverride ?? activeTenant,
       targetName: volName.trim() || "draft-volume",
       spec: {
         name: volName.trim(),
@@ -120,8 +134,15 @@ export function StorageView() {
 
   const handleBlurValidate = async () => {
     if (!volName.trim()) return;
+    const requestTenant = activeTenant;
+    const reqSeq = ++validationSeqRef.current;
+    const isCurrent = () =>
+      useClusterStore.getState().activeTenant === requestTenant &&
+      validationSeqRef.current === reqSeq &&
+      useClusterStore.getState().createVolumeOpen;
     try {
-      const res = await validateSingleOperation([buildVolumeOp()]);
+      const res = await validateSingleOperation([buildVolumeOp(requestTenant)]);
+      if (!isCurrent()) return;
       const failed = res.results.find((r) => !r.passed);
       if (res.valid && !failed) {
         setValidationNote({
@@ -135,6 +156,7 @@ export function StorageView() {
         });
       }
     } catch (err) {
+      if (!isCurrent()) return;
       setValidationNote({
         ok: false,
         text: err instanceof Error ? err.message : "Validation failed",
@@ -153,18 +175,28 @@ export function StorageView() {
       }
       return;
     }
+    const requestTenant = activeTenant;
+    const reqSeq = ++submitSeqRef.current;
+    validationSeqRef.current += 1;
+    const isCurrent = () =>
+      useClusterStore.getState().activeTenant === requestTenant &&
+      submitSeqRef.current === reqSeq &&
+      useClusterStore.getState().createVolumeOpen;
     try {
       const res = await commitTransaction(
-        [buildVolumeOp()],
+        [buildVolumeOp(requestTenant)],
         `Create volume ${volName.trim()}`,
-        { tenantId: activeTenant }
+        { tenantId: requestTenant }
       );
-      applyMutationReceipt(res.receipt, res.activity);
+      if (!isCurrent()) return;
+      applyMutationReceipt(res.receipt, res.activity, requestTenant);
       await refreshAll();
+      if (!isCurrent()) return;
       setVolName("");
       setValidationNote(null);
       setCreateVolumeOpen(false);
     } catch (err) {
+      if (!isCurrent()) return;
       setValidationNote({
         ok: false,
         text: err instanceof Error ? err.message : "Volume creation failed",
@@ -174,31 +206,45 @@ export function StorageView() {
 
   const handleSnapshot = async (volumeId: string, volumeName: string) => {
     setActionError(null);
+    const requestTenant = activeTenant;
+    const reqSeq = ++actionSeqRef.current;
+    const isCurrent = () =>
+      useClusterStore.getState().activeTenant === requestTenant &&
+      actionSeqRef.current === reqSeq;
     try {
       const snapName = `${volumeName}-snap-${Date.now().toString(36).slice(-4)}`;
       const res = await storageClient.createSnapshot({
-        tenantId: activeTenant,
+        tenantId: requestTenant,
         volumeId,
         name: snapName,
       });
+      if (!isCurrent()) return;
       if (res.snapshot) addSnapshot(res.snapshot);
-      applyMutationReceipt(res.receipt);
+      applyMutationReceipt(res.receipt, undefined, requestTenant);
       await refreshAll();
     } catch (err) {
+      if (!isCurrent()) return;
       setActionError(err instanceof Error ? err.message : "Snapshot failed");
     }
   };
 
   const handleDeleteVolume = async (id: string) => {
     setActionError(null);
+    const requestTenant = activeTenant;
+    const reqSeq = ++actionSeqRef.current;
+    const isCurrent = () =>
+      useClusterStore.getState().activeTenant === requestTenant &&
+      actionSeqRef.current === reqSeq;
     try {
-      const res = await storageClient.deleteVolume({ tenantId: activeTenant, id });
-      applyMutationReceipt(res.receipt);
+      const res = await storageClient.deleteVolume({ tenantId: requestTenant, id });
+      if (!isCurrent()) return;
+      applyMutationReceipt(res.receipt, undefined, requestTenant);
       if (selectedResource?.kind === "volume" && selectedResource.id === id) {
         setSelectedResource(null);
       }
       await refreshAll();
     } catch (err) {
+      if (!isCurrent()) return;
       setActionError(err instanceof Error ? err.message : "Delete volume failed");
     }
   };
@@ -446,6 +492,7 @@ export function StorageView() {
 
       {createVolumeOpen ? (
         <div
+          data-testid="create-volume-drawer"
           role="region"
           aria-labelledby={drawerHeadingId}
           className="fixed inset-y-[36px] right-0 z-30 flex w-[420px] flex-col border-l border-[#27272a] bg-[#18181b]"
@@ -558,7 +605,10 @@ export function StorageView() {
                 </div>
               </div>
 
-              <div className="min-h-[38px] rounded-[4px] border border-[#27272a] bg-[#09090b] px-3 py-2 text-[12px]">
+              <div
+                data-testid="volume-validation-banner"
+                className="min-h-[38px] rounded-[4px] border border-[#27272a] bg-[#09090b] px-3 py-2 text-[12px]"
+              >
                 {validating ? (
                   <span className="mono-telemetry text-[#fbbf24]">Validating...</span>
                 ) : validationNote ? (
