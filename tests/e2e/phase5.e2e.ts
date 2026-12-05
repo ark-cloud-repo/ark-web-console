@@ -38,6 +38,8 @@ interface Phase5MockState {
   delayNextCommitMs: number;
   delayNextValidateMs: number;
   failNextValidateMessage: string;
+  delayCompileMsByPrompt: Record<string, number>;
+  compileCalls: string[];
   delayGetTopologyMsByTenant: Record<string, number>;
   delayRewireMsByTenant: Record<string, number>;
   delayRefreshMsByTenant: Record<string, number>;
@@ -66,6 +68,8 @@ function createPhase5State(): Phase5MockState {
     delayNextCommitMs: 0,
     delayNextValidateMs: 0,
     failNextValidateMessage: "",
+    delayCompileMsByPrompt: {},
+    compileCalls: [],
     delayGetTopologyMsByTenant: {},
     delayRewireMsByTenant: {},
     delayRefreshMsByTenant: {},
@@ -753,6 +757,17 @@ async function mountPhase5Mocks(browser: Browser, state: Phase5MockState) {
       const reqTenant = String(body.tenantId || "prod-core");
       const reqHeadRev = state.headRevByTenant[reqTenant] ?? state.headRev;
       const prompt = String(body.prompt ?? "app-01");
+      state.compileCalls.push(prompt);
+      let compileDelayMs = 0;
+      for (const [needle, ms] of Object.entries(state.delayCompileMsByPrompt)) {
+        if (ms > 0 && prompt.includes(needle)) {
+          compileDelayMs = ms;
+          break;
+        }
+      }
+      if (compileDelayMs > 0) {
+        await new Promise((r) => setTimeout(r, compileDelayMs));
+      }
       const isSecondDraft = prompt.includes("app-02");
       const target = isSecondDraft ? "app-02" : prompt.includes("app-01") ? "app-01" : "jev-vm-01";
       const ghostId = isSecondDraft ? "ghost-e2e-002" : "ghost-e2e-001";
@@ -1647,5 +1662,32 @@ describe("Ark Phase 5 UX Console", () => {
     await expect(screen.getByTestId("sync-status-pill")).not.toContainText("rev-005");
     await expect(screen.getByTestId("sync-status-pill")).toContainText("rev-st");
     await expect(screen.getByRole("cell", "vol-prod-ok")).toHaveCount(0);
+  });
+
+  test("blocks duplicate Enter compile while in flight and discards delayed earlier Jev blueprint response", async ({ screen }) => {
+    await screen.getByRole("button", "Open Quick Jumper").tap();
+    await screen.getByTestId("cmdk-mode-jev").tap();
+    const promptInput = screen.getByTestId("jev-prompt-input");
+    await promptInput.fill("Create 4 vCPU VM app-01 in subnet sub-prod");
+    state.delayCompileMsByPrompt["app-01"] = 500;
+
+    await promptInput.press("Enter");
+    await promptInput.press("Enter");
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    await expect(state.compileCalls).toHaveLength(1);
+
+    await promptInput.fill("Create 4 vCPU VM app-02 in subnet sub-prod");
+    await promptInput.press("Enter");
+    await expect(screen.getByTestId("jev-ghost-preview")).toBeVisible();
+    await expect(screen.getByTestId("jev-ghost-preview")).toContainText("app-02");
+
+    await new Promise((resolve) => setTimeout(resolve, 650));
+    await expect(screen.getByTestId("jev-ghost-preview")).toContainText("app-02");
+    await expect(screen.getByTestId("jev-ghost-preview")).not.toContainText("app-01");
+    await expect(state.compileCalls).toHaveLength(2);
+
+    await screen.getByTestId("jev-stage-btn").tap();
+    await expect(screen.getByTestId("draft-op-app-02")).toBeVisible();
+    await expect(screen.getByTestId("draft-op-app-01")).toHaveCount(0);
   });
 });

@@ -35,6 +35,9 @@ export function QuickJumperModal() {
 
   const dialogRef = useRef<HTMLDialogElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const compileSeqRef = useRef(0);
+  const promptGenRef = useRef(0);
+  const compilingRef = useRef(false);
   const titleId = useId();
   const [cmdkMode, setCmdkMode] = useState<"jump" | "jev">("jump");
   const [query, setQuery] = useState("");
@@ -44,6 +47,19 @@ export function QuickJumperModal() {
   const [compileError, setCompileError] = useState<string | null>(null);
   const [ghostResponse, setGhostResponse] = useState<CompileIntentResponse | null>(null);
   const [ghostResponseTenant, setGhostResponseTenant] = useState<string>("");
+  const [ghostResponseSeq, setGhostResponseSeq] = useState<number>(0);
+  const [ghostResponsePromptGen, setGhostResponsePromptGen] = useState<number>(0);
+
+  const invalidateJevState = () => {
+    compileSeqRef.current += 1;
+    compilingRef.current = false;
+    setCompiling(false);
+    setGhostResponse(null);
+    setGhostResponseTenant("");
+    setGhostResponseSeq(0);
+    setGhostResponsePromptGen(0);
+    setCompileError(null);
+  };
 
   const candidateGhostId = ghostResponse?.ghostPreview?.ghostDraftId?.trim() ?? "";
   const conflictingGhostId = useMemo(
@@ -55,9 +71,8 @@ export function QuickJumperModal() {
   );
 
   useEffect(() => {
-    setGhostResponse(null);
-    setGhostResponseTenant("");
-    setCompileError(null);
+    promptGenRef.current += 1;
+    invalidateJevState();
   }, [activeTenant]);
 
   useEffect(() => {
@@ -67,30 +82,41 @@ export function QuickJumperModal() {
       setCmdkMode("jump");
       setQuery("");
       setActiveIndex(0);
-      setCompileError(null);
-      setGhostResponse(null);
-      setGhostResponseTenant("");
+      promptGenRef.current += 1;
+      invalidateJevState();
       dialog.showModal();
       inputRef.current?.focus();
     } else if (!open && dialog.open) {
+      promptGenRef.current += 1;
+      invalidateJevState();
       dialog.close();
     }
   }, [open]);
 
   const handleCompileIntent = async () => {
     const trimmed = jevPrompt.trim();
-    if (!trimmed) return;
+    if (!trimmed || compilingRef.current) return;
     const compileTenant = activeTenant;
+    const reqSeq = ++compileSeqRef.current;
+    const reqPromptGen = promptGenRef.current;
+    compilingRef.current = true;
     setCompiling(true);
     setCompileError(null);
     setGhostResponse(null);
     setGhostResponseTenant("");
+    setGhostResponseSeq(0);
+    setGhostResponsePromptGen(0);
+    const isCurrent = () =>
+      useClusterStore.getState().activeTenant === compileTenant &&
+      compileSeqRef.current === reqSeq &&
+      promptGenRef.current === reqPromptGen &&
+      useClusterStore.getState().quickJumperOpen;
     try {
       const res = await intentClient.compileIntent({
         tenantId: compileTenant,
         prompt: trimmed,
       });
-      if (useClusterStore.getState().activeTenant !== compileTenant) {
+      if (!isCurrent()) {
         return;
       }
       if (!res.validation?.valid || !res.ghostPreview?.ghostDraftId) {
@@ -101,14 +127,30 @@ export function QuickJumperModal() {
       }
       setGhostResponse(res);
       setGhostResponseTenant(compileTenant);
+      setGhostResponseSeq(reqSeq);
+      setGhostResponsePromptGen(reqPromptGen);
     } catch (err) {
-      if (useClusterStore.getState().activeTenant === compileTenant) {
+      if (isCurrent()) {
         setCompileError(err instanceof Error ? err.message : "Failed to compile intent");
       }
     } finally {
-      setCompiling(false);
+      if (compileSeqRef.current === reqSeq) {
+        compilingRef.current = false;
+        setCompiling(false);
+      }
     }
   };
+
+  const isLatestGhost = Boolean(
+    ghostResponse &&
+      !compiling &&
+      ghostResponseTenant === activeTenant &&
+      ghostResponseSeq === compileSeqRef.current &&
+      ghostResponsePromptGen === promptGenRef.current &&
+      ghostResponse.ghostPreview?.ghostDraftId &&
+      ghostResponse.validation?.valid &&
+      ghostResponse.operations.length > 0
+  );
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -277,7 +319,11 @@ export function QuickJumperModal() {
               role="tab"
               aria-selected={cmdkMode === "jump"}
               data-testid="cmdk-mode-jump"
-              onClick={() => setCmdkMode("jump")}
+              onClick={() => {
+                setCmdkMode("jump");
+                promptGenRef.current += 1;
+                invalidateJevState();
+              }}
               className={`rounded-[4px] px-2 py-0.5 text-[11px] font-medium ${
                 cmdkMode === "jump"
                   ? "bg-[#8b5cf6] text-[#fafafa]"
@@ -317,11 +363,17 @@ export function QuickJumperModal() {
                 data-testid="jev-prompt-input"
                 placeholder="Create 4 vCPU 8GB VM app-01 in subnet sub-prod..."
                 value={jevPrompt}
-                onChange={(e) => setJevPrompt(e.target.value)}
+                onChange={(e) => {
+                  setJevPrompt(e.target.value);
+                  promptGenRef.current += 1;
+                  invalidateJevState();
+                }}
                 onKeyDown={(e) => {
                   if (e.key === "Enter") {
                     e.preventDefault();
-                    void handleCompileIntent();
+                    if (!compilingRef.current && jevPrompt.trim()) {
+                      void handleCompileIntent();
+                    }
                   }
                 }}
                 className="mono-telemetry h-9 flex-1 rounded-[4px] border border-[#27272a] bg-[#09090b] px-2.5 text-[12px] text-[#fafafa] placeholder-[#71717a]"
@@ -406,14 +458,9 @@ export function QuickJumperModal() {
                       <button
                         type="button"
                         data-testid="jev-replace-ghost-btn"
-                        disabled={
-                          ghostResponseTenant !== activeTenant ||
-                          !ghostResponse.ghostPreview?.ghostDraftId ||
-                          !ghostResponse.validation?.valid ||
-                          ghostResponse.operations.length === 0
-                        }
+                        disabled={!isLatestGhost}
                         onClick={() => {
-                          if (ghostResponseTenant !== activeTenant) return;
+                          if (!isLatestGhost || !ghostResponse) return;
                           if (
                             stageGhostBlueprint(ghostResponse, activeTenant, {
                               replaceExistingGhost: true,
@@ -432,14 +479,9 @@ export function QuickJumperModal() {
                   <button
                     type="button"
                     data-testid="jev-stage-btn"
-                    disabled={
-                      ghostResponseTenant !== activeTenant ||
-                      !ghostResponse.ghostPreview?.ghostDraftId ||
-                      !ghostResponse.validation?.valid ||
-                      ghostResponse.operations.length === 0
-                    }
+                    disabled={!isLatestGhost}
                     onClick={() => {
-                      if (ghostResponseTenant !== activeTenant) return;
+                      if (!isLatestGhost || !ghostResponse) return;
                       if (stageGhostBlueprint(ghostResponse, activeTenant)) {
                         setOpen(false);
                       }
