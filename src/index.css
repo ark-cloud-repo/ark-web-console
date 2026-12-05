@@ -143,3 +143,25 @@ a:focus-visible,
   border: 0 !important;
   white-space: nowrap !important;
 }
+
+.react-flow__controls {
+  background-color: #18181b;
+  border: 1px solid #27272a;
+  border-radius: 4px;
+  box-shadow: none;
+}
+
+.react-flow__controls-button {
+  background-color: #18181b;
+  border-bottom: 1px solid #27272a;
+  color: #fafafa;
+  fill: #fafafa;
+}
+
+.react-flow__controls-button:hover {
+  background-color: #1f1f23;
+}
+
+.react-flow__attribution {
+  display: none;
+}
