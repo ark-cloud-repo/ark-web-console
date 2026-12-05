@@ -13,6 +13,9 @@ export function DraftCartDrawer() {
   const cartOpen = useTransactionStore((s) => s.cartOpen);
   const setCartOpen = useTransactionStore((s) => s.setCartOpen);
   const draftQueue = useTransactionStore((s) => s.draftQueue);
+  const cartVersion = useTransactionStore((s) => s.cartVersion);
+  const validatedCartVersion = useTransactionStore((s) => s.validatedCartVersion);
+  const validatedTenantId = useTransactionStore((s) => s.validatedTenantId);
   const draftComment = useTransactionStore((s) => s.draftComment);
   const setDraftComment = useTransactionStore((s) => s.setDraftComment);
   const removeFromDraft = useTransactionStore((s) => s.removeFromDraft);
@@ -43,6 +46,21 @@ export function DraftCartDrawer() {
 
   if (!cartOpen) return null;
 
+  const hasGhostOrigin =
+    Boolean(activeGhostDraft) || draftQueue.some((op) => Boolean(op.sourceGhostDraftId));
+  const validationCurrent =
+    Boolean(lastValidation?.valid) &&
+    validatedCartVersion === cartVersion &&
+    Boolean(expectedHeadRevisionId) &&
+    (!validatedTenantId || validatedTenantId === activeTenant);
+  const ghostReady =
+    !hasGhostOrigin ||
+    Boolean(
+      activeGhostDraft?.ghostDraftId &&
+        !activeGhostDraft.needsRevalidation &&
+        activeGhostDraft.ghostConfirmed
+    );
+
   const handleValidate = async () => {
     if (draftQueue.length === 0) return;
     setSubmitError(null);
@@ -50,7 +68,8 @@ export function DraftCartDrawer() {
       await validateOperations(
         draftQueue,
         draftComment.trim() || `Staged batch (${draftQueue.length} ops)`,
-        TransactionMode.STAGED
+        TransactionMode.STAGED,
+        activeTenant
       );
     } catch (err) {
       setSubmitError(err instanceof Error ? err.message : "Batch validation failed");
@@ -59,34 +78,28 @@ export function DraftCartDrawer() {
 
   const handleCommit = async () => {
     if (draftQueue.length === 0) return;
-    if (activeGhostDraft && !activeGhostDraft.ghostConfirmed) {
-      setSubmitError("Confirm the AI Ghost Blueprint lock before committing.");
+    if (!validationCurrent) {
+      setSubmitError("Run Validate Draft on the current batch before committing.");
+      return;
+    }
+    if (!ghostReady) {
+      setSubmitError(
+        activeGhostDraft?.needsRevalidation
+          ? "Re-run Validate Draft and confirm the modified Ghost Blueprint before committing."
+          : "Confirm the AI Ghost Blueprint lock before committing."
+      );
       return;
     }
     setSubmitError(null);
     try {
-      let headRev = expectedHeadRevisionId;
-      if (!headRev) {
-        const val = await validateOperations(
-          draftQueue,
-          draftComment.trim() || `Staged batch (${draftQueue.length} ops)`,
-          TransactionMode.STAGED
-        );
-        if (!val.valid) {
-          const failed = val.results.find((r) => !r.passed);
-          setSubmitError(failed?.errorMessage || "Batch validation failed");
-          return;
-        }
-        headRev = val.headRevisionId;
-      }
       const res = await commitTransaction(
         draftQueue,
         draftComment.trim() || `Commit staged batch (${draftQueue.length} ops)`,
         {
           mode: TransactionMode.STAGED,
-          expectedHeadRevisionId: activeGhostDraft?.headRevisionId || headRev,
+          expectedHeadRevisionId,
           ghostDraftId: activeGhostDraft?.ghostDraftId ?? "",
-          ghostConfirmed: activeGhostDraft ? activeGhostDraft.ghostConfirmed : false,
+          ghostConfirmed: Boolean(activeGhostDraft?.ghostConfirmed),
           fromDraftQueue: true,
         }
       );
@@ -99,8 +112,10 @@ export function DraftCartDrawer() {
 
   const commitDisabled =
     committing ||
+    validating ||
     draftQueue.length === 0 ||
-    Boolean(activeGhostDraft && !activeGhostDraft.ghostConfirmed);
+    !validationCurrent ||
+    !ghostReady;
 
   return (
     <div
@@ -157,10 +172,23 @@ export function DraftCartDrawer() {
             <p className="mt-1.5 text-[12px] text-[#fafafa]">
               {activeGhostDraft.decisionSummary}
             </p>
+            {activeGhostDraft.needsRevalidation ? (
+              <p
+                data-testid="ghost-revalidation-banner"
+                className="mono-telemetry mt-2 text-[11px] text-[#fbbf24]"
+              >
+                Re-run Validate Draft to approve modified Ghost Blueprint
+              </p>
+            ) : null}
             <label className="mt-2.5 flex cursor-pointer items-center gap-2 rounded-[4px] border border-[#27272a] bg-[#09090b] px-2.5 py-2 text-[11px] text-[#fafafa]">
               <input
                 type="checkbox"
                 data-testid="ghost-confirm-checkbox"
+                disabled={
+                  !activeGhostDraft.ghostDraftId ||
+                  activeGhostDraft.needsRevalidation ||
+                  !validationCurrent
+                }
                 checked={activeGhostDraft.ghostConfirmed}
                 onChange={(e) => setGhostConfirmed(e.target.checked)}
               />

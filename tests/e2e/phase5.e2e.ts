@@ -29,8 +29,12 @@ interface Phase5MockState {
   vpcs: Array<Record<string, unknown>>;
   subnets: Array<Record<string, unknown>>;
   activities: Array<Record<string, unknown>>;
-  nodes: Array<Record<string, unknown>>;
   lastCommitPayload: Record<string, unknown> | null;
+  lastValidatePayload: Record<string, unknown> | null;
+  lastRewirePayload: Record<string, unknown> | null;
+  delayRev002Ms: number;
+  failNextStagedRewire: boolean;
+  nodes: Array<Record<string, unknown>>;
   rewired: boolean;
   restored: boolean;
 }
@@ -39,6 +43,10 @@ function createPhase5State(): Phase5MockState {
   return {
     headRev: "rev-002",
     lastCommitPayload: null,
+    lastValidatePayload: null,
+    lastRewirePayload: null,
+    delayRev002Ms: 0,
+    failNextStagedRewire: false,
     rewired: false,
     restored: false,
     workloads: [
@@ -97,6 +105,14 @@ function createPhase5State(): Phase5MockState {
               subnetId: "sub-edge",
               ipAddress: "10.20.2.15",
               macAddress: "52:54:00:b2:11:04",
+              floatingIp: "",
+              vlanId: 30,
+            },
+            {
+              nicName: "eth1",
+              subnetId: "sub-edge",
+              ipAddress: "10.20.2.16",
+              macAddress: "52:54:00:b2:11:05",
               floatingIp: "",
               vlanId: 30,
             },
@@ -365,7 +381,7 @@ async function mountPhase5Mocks(browser: Browser, state: Phase5MockState) {
       });
       return;
     }
-    if (url.endsWith("NetworkService/TracePacket")) {
+    if (url.endsWith("NetworkDiagnosticsService/TracePacket")) {
       await ok({
         finalVerdict: 1,
         summary: "tcp/5432 ALLOW via lr-vpc-prod (2 ACL hits)",
@@ -400,17 +416,80 @@ async function mountPhase5Mocks(browser: Browser, state: Phase5MockState) {
       });
       return;
     }
-    if (url.endsWith("NetworkService/RewireWorkloadNic")) {
+    if (url.endsWith("PatchBayService/RewireWorkloadNic")) {
+      state.lastRewirePayload = body;
       const wlId = String(body.workloadId ?? "wl-api-01");
+      const nicName = String(body.nicName ?? "eth0");
       const targetSub = String(body.targetSubnetId ?? "sub-prod");
       const wl = state.workloads.find((w) => w.id === wlId);
+      const stagedOnly = Boolean(body.dryRunOnly) || Number(body.mode) === 2;
+      if (stagedOnly) {
+        if (state.failNextStagedRewire) {
+          state.failNextStagedRewire = false;
+          await ok({
+            workload: wl,
+            allocatedIp: "",
+            validation: {
+              valid: false,
+              timing: { preflightUs: 90, dryRunMs: 3, reconcileMs: 0 },
+              results: [
+                {
+                  operationId: `op-rewire-${nicName}`,
+                  passed: false,
+                  stage: "DRY_RUN",
+                  field: "ip_address",
+                  errorCode: "IP_CONFLICT",
+                  errorMessage: "IP_CONFLICT: subnet address exhausted",
+                },
+              ],
+              executionOrderIds: [],
+              headRevisionId: state.headRev,
+            },
+          });
+          return;
+        }
+        await ok({
+          workload: wl,
+          allocatedIp: "10.20.1.88",
+          stagedOperation: {
+            operationId: `op-rewire-${nicName}`,
+            action: 2,
+            kind: 1,
+            tenantId: "prod-core",
+            targetName: String(wl?.name ?? "vm-api-01"),
+            partialNicRewire: true,
+            patchUpdate: true,
+            spec: { nics: [{ nic_name: nicName, subnet_id: targetSub, ip_address: "10.20.1.88" }] },
+          },
+          validation: {
+            valid: true,
+            timing: { preflightUs: 100, dryRunMs: 4, reconcileMs: 0 },
+            results: [
+              {
+                operationId: `op-rewire-${nicName}`,
+                passed: true,
+                stage: "DRY_RUN",
+                field: "",
+                errorCode: "",
+                errorMessage: "",
+              },
+            ],
+            executionOrderIds: [`op-rewire-${nicName}`],
+            headRevisionId: state.headRev,
+          },
+        });
+        return;
+      }
       if (wl) {
         const spec = wl.spec as { nics: Array<Record<string, unknown>> };
-        spec.nics[0] = {
-          ...spec.nics[0],
-          subnetId: targetSub,
-          ipAddress: "10.20.1.88",
-        };
+        const idx = spec.nics.findIndex((n) => n.nicName === nicName);
+        if (idx >= 0) {
+          spec.nics[idx] = {
+            ...spec.nics[idx],
+            subnetId: targetSub,
+            ipAddress: "10.20.1.88",
+          };
+        }
       }
       state.rewired = true;
       state.headRev = "rev-003";
@@ -424,6 +503,9 @@ async function mountPhase5Mocks(browser: Browser, state: Phase5MockState) {
 
     if (url.endsWith("ActivityService/GetRevisionSnapshot")) {
       const revId = String(body.revisionId ?? "rev-001");
+      if (revId === "rev-002" && state.delayRev002Ms > 0) {
+        await new Promise((resolve) => setTimeout(resolve, state.delayRev002Ms));
+      }
       const isOld = revId === "rev-001";
       await ok({
         revisionId: revId,
@@ -446,7 +528,7 @@ async function mountPhase5Mocks(browser: Browser, state: Phase5MockState) {
       });
       return;
     }
-    if (url.endsWith("ActivityService/SimulateCherryPickRestore")) {
+    if (url.endsWith("TimeMachineService/SimulateCherryPickRestore")) {
       await ok({
         impact: {
           sourceRevisionId: String(body.sourceRevisionId ?? "rev-001"),
@@ -464,7 +546,7 @@ async function mountPhase5Mocks(browser: Browser, state: Phase5MockState) {
       });
       return;
     }
-    if (url.endsWith("ActivityService/ExecuteCherryPickRestore")) {
+    if (url.endsWith("TimeMachineService/ExecuteCherryPickRestore")) {
       state.restored = true;
       state.headRev = "rev-004";
       const target = state.workloads.find((w) => w.name === "vm-db-primary-01");
@@ -500,7 +582,7 @@ async function mountPhase5Mocks(browser: Browser, state: Phase5MockState) {
       return;
     }
 
-    if (url.endsWith("TransactionService/CompileIntent")) {
+    if (url.endsWith("IntentService/CompileIntent")) {
       const prompt = String(body.prompt ?? "app-01");
       const target = prompt.includes("app-01") ? "app-01" : "jev-vm-01";
       await ok({
@@ -516,6 +598,7 @@ async function mountPhase5Mocks(browser: Browser, state: Phase5MockState) {
             kind: 1,
             tenantId: "prod-core",
             targetName: target,
+            sourceGhostDraftId: "ghost-e2e-001",
             spec: {
               name: target,
               vcpu: 4,
@@ -544,19 +627,25 @@ async function mountPhase5Mocks(browser: Browser, state: Phase5MockState) {
           ],
           executionOrderIds: ["op-jev-1"],
           headRevisionId: state.headRev,
+          operationsDigest: "sha256:e2edigest001",
+          ghostDraftId: "ghost-e2e-001",
         },
       });
       return;
     }
 
     if (url.endsWith("TransactionService/ValidateTransaction")) {
+      state.lastValidatePayload = body;
       const ops = (body.operations as Array<Record<string, unknown>>) ?? [];
       const orderIds = ops.map((o) => String(o.operationId ?? ""));
+      const ghostDraftId = String(body.ghostDraftId ?? "");
       await ok({
         valid: true,
         timing: { preflightUs: 240, dryRunMs: 12, reconcileMs: 0 },
         executionOrderIds: orderIds.reverse(),
         headRevisionId: state.headRev,
+        operationsDigest: ghostDraftId ? "sha256:revalidated" : "",
+        ghostDraftId,
         results: ops.map((o) => ({
           operationId: String(o.operationId ?? ""),
           passed: true,
@@ -746,5 +835,99 @@ describe("Ark Phase 5 UX Console", () => {
     });
 
     await expect(greenNodes).toHaveLength(0);
+  });
+
+  test("preserves ghost provenance across cart edits and requires revalidation before commit", async ({ screen }) => {
+    await screen.getByRole("button", "Open Quick Jumper").tap();
+    await screen.getByTestId("cmdk-mode-jev").tap();
+    await screen.getByTestId("jev-prompt-input").fill("Create 4 vCPU VM app-01 in subnet sub-prod");
+    await screen.getByTestId("jev-compile-btn").tap();
+    await screen.getByTestId("jev-ghost-preview").waitFor();
+    await screen.getByTestId("jev-stage-btn").tap();
+    await screen.getByTestId("ghost-safety-card").waitFor();
+
+    await screen.getByRole("button", "Close Draft Cart").tap();
+    await screen.getByRole("button", "New Workload").tap();
+    await screen.getByLabel("Workload Name").fill("vm-extra-01");
+    await screen.getByLabel("Static IP").fill("10.20.1.66");
+    await screen.getByRole("button", "Stage to Draft Cart").tap();
+
+    await screen.getByTestId("ghost-revalidation-banner").waitFor();
+    await expect(screen.getByTestId("ghost-confirm-checkbox")).toBeDisabled();
+    await expect(screen.getByTestId("draft-commit-btn")).toBeDisabled();
+
+    await screen.getByTestId("draft-validate-btn").tap();
+    await screen.getByTestId("draft-validation-status").waitFor();
+    await screen.getByTestId("ghost-confirm-checkbox").check();
+    await screen.getByTestId("draft-commit-btn").tap();
+
+    await expect(screen.getByRole("cell", "vm-extra-01")).toBeVisible();
+    await expect(state.lastValidatePayload?.ghostDraftId).toBe("ghost-e2e-001");
+    await expect(state.lastCommitPayload?.ghostDraftId).toBe("ghost-e2e-001");
+    await expect(state.lastCommitPayload?.ghostConfirmed).toBe(true);
+    await expect(state.lastCommitPayload?.expectedHeadRevisionId).toBe("rev-002");
+    await expect((state.lastCommitPayload?.operations as unknown[]).length).toBe(2);
+  });
+
+  test("preserves existing normal cart ops when staging Jev ghost blueprint", async ({ screen }) => {
+    await screen.getByTestId("tx-mode-toggle").tap();
+    await screen.getByRole("button", "New Workload").tap();
+    await screen.getByLabel("Workload Name").fill("vm-normal-first");
+    await screen.getByLabel("Static IP").fill("10.20.1.51");
+    await screen.getByRole("button", "Stage to Draft Cart").tap();
+    await screen.getByTestId("draft-op-vm-normal-first").waitFor();
+
+    await screen.getByRole("button", "Close Draft Cart").tap();
+    await screen.getByRole("button", "Open Quick Jumper").tap();
+    await screen.getByTestId("cmdk-mode-jev").tap();
+    await screen.getByTestId("jev-prompt-input").fill("Create 4 vCPU VM app-01 in subnet sub-prod");
+    await screen.getByTestId("jev-compile-btn").tap();
+    await screen.getByTestId("jev-ghost-preview").waitFor();
+    await screen.getByTestId("jev-stage-btn").tap();
+
+    await expect(screen.getByTestId("draft-op-vm-normal-first")).toBeVisible();
+    await expect(screen.getByTestId("draft-op-app-01")).toBeVisible();
+    await screen.getByTestId("ghost-revalidation-banner").waitFor();
+    await expect(screen.getByTestId("draft-commit-btn")).toBeDisabled();
+  });
+
+  test("ignores delayed stale Time-Machine responses after rapid scrub", async ({ screen }) => {
+    state.delayRev002Ms = 350;
+    await screen.getByRole("button", "Audit History").tap();
+    await screen.getByTestId("audit-tab-timemachine").tap();
+    const slider = screen.getByTestId("timemachine-slider");
+    await slider.fill("0");
+    await screen.getByTestId("cherrypick-sim-vm-db-primary-01").waitFor();
+
+    await new Promise((resolve) => setTimeout(resolve, 450));
+    await expect(screen.getByTestId("snapshot-resource-vm-db-primary-01")).toContainText("MODIFIED SINCE");
+
+    await screen.getByTestId("cherrypick-sim-vm-db-primary-01").tap();
+    await screen.getByTestId("cherrypick-impact-panel").waitFor();
+    await expect(screen.getByTestId("cherrypick-exec-btn")).toBeEnabled();
+
+    await slider.fill("1");
+    await expect(screen.getByTestId("cherrypick-exec-btn")).toHaveCount(0);
+  });
+
+  test("rewires selected secondary NIC eth1 and refuses invalid staged rewire", async ({ screen }) => {
+    await screen.getByRole("button", { name: /Networks/ }).tap();
+    await screen.getByTestId("networks-tab-patchbay").tap();
+    await screen.getByTestId("nic-handle-wl-api-01-eth0").waitFor();
+    await screen.getByTestId("nic-handle-wl-api-01-eth1").waitFor();
+
+    await screen.getByTestId("patchbay-rewire-workload").selectOption({ value: "wl-api-01" });
+    await screen.getByTestId("patchbay-rewire-nic").selectOption({ value: "eth1" });
+    await screen.getByTestId("patchbay-rewire-subnet").selectOption({ value: "sub-prod" });
+    await screen.getByTestId("patchbay-rewire-btn").tap();
+    await screen.getByTestId("patchbay-rewire-feedback").waitFor();
+    await expect(state.lastRewirePayload?.nicName).toBe("eth1");
+
+    await screen.getByTestId("tx-mode-toggle").tap();
+    state.failNextStagedRewire = true;
+    await screen.getByTestId("patchbay-rewire-nic").selectOption({ value: "eth0" });
+    await screen.getByTestId("patchbay-rewire-btn").tap();
+    await expect(screen.getByTestId("patchbay-rewire-feedback")).toContainText("IP_CONFLICT");
+    await expect(screen.getByTestId("draft-cart-drawer")).toHaveCount(0);
   });
 });

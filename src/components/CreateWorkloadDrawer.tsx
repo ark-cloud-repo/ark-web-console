@@ -24,9 +24,8 @@ export function CreateWorkloadDrawer() {
   const mode = useTransactionStore((s) => s.mode);
   const addToDraft = useTransactionStore((s) => s.addToDraft);
   const setCartOpen = useTransactionStore((s) => s.setCartOpen);
-  const validateOperations = useTransactionStore((s) => s.validateOperations);
+  const validateSingleOperation = useTransactionStore((s) => s.validateSingleOperation);
   const commitTransaction = useTransactionStore((s) => s.commitTransaction);
-  const clearValidation = useTransactionStore((s) => s.clearValidation);
   const validating = useTransactionStore((s) => s.validating);
   const committing = useTransactionStore((s) => s.committing);
 
@@ -62,10 +61,9 @@ export function CreateWorkloadDrawer() {
     if (!targetNode && nodes.length > 0) {
       setTargetNode(nodes[0].name);
     }
-    clearValidation();
     setValidationStatus({ state: "idle", message: "" });
     setSubmitError(null);
-  }, [open, subnets, nodes, subnetId, targetNode, clearValidation]);
+  }, [open, subnets, nodes, subnetId, targetNode]);
 
   if (!open) return null;
 
@@ -100,7 +98,7 @@ export function CreateWorkloadDrawer() {
   const runBlurValidation = async () => {
     if (!name.trim() && !staticIp.trim()) return;
     try {
-      const res = await validateOperations([buildOp()]);
+      const res = await validateSingleOperation([buildOp()]);
       const failedResult = res.results.find((r) => !r.passed);
       const timingText = res.timing
         ? `Pre-flight ${res.timing.preflightUs} µs · Dry-Run ${res.timing.dryRunMs} ms`
@@ -160,7 +158,7 @@ export function CreateWorkloadDrawer() {
         setCartOpen(true);
         return;
       }
-      const validation = await validateOperations([op]);
+      const validation = await validateSingleOperation([op]);
       const failedResult = validation.results.find((r) => !r.passed);
       if (!validation.valid || failedResult) {
         const msg = failedResult?.errorMessage || "Pre-commit dry-run failed";

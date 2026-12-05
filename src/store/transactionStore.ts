@@ -22,6 +22,7 @@ export interface GhostDraftContext {
   modelId: string;
   fallbackReason: string;
   ghostConfirmed: boolean;
+  needsRevalidation: boolean;
 }
 
 export interface CommitTransactionOptions {
@@ -37,6 +38,9 @@ export interface TransactionState {
   cartOpen: boolean;
   draftComment: string;
   draftQueue: TransactionOperation[];
+  cartVersion: number;
+  validatedCartVersion: number | null;
+  validatedTenantId: string;
   validating: boolean;
   committing: boolean;
   lastValidation: ValidateTransactionResponse | null;
@@ -51,13 +55,19 @@ export interface TransactionState {
   removeFromDraft: (operationId: string) => void;
   clearDraft: () => void;
   clearValidation: () => void;
-  stageGhostBlueprint: (resp: CompileIntentResponse) => void;
+  stageGhostBlueprint: (resp: CompileIntentResponse, tenantId?: string) => boolean;
   setGhostConfirmed: (confirmed: boolean) => void;
   clearGhostDraft: () => void;
-  validateOperations: (
+  validateSingleOperation: (
     ops: TransactionOperation[],
     comment?: string,
     modeOverride?: TransactionMode
+  ) => Promise<ValidateTransactionResponse>;
+  validateOperations: (
+    ops: TransactionOperation[],
+    comment?: string,
+    modeOverride?: TransactionMode,
+    tenantId?: string
   ) => Promise<ValidateTransactionResponse>;
   commitTransaction: (
     ops: TransactionOperation[],
@@ -65,6 +75,8 @@ export interface TransactionState {
     opts?: CommitTransactionOptions
   ) => Promise<CommitTransactionResponse>;
 }
+
+let cartValidationSeq = 0;
 
 export function buildTransactionOperation(params: {
   operationId?: string;
@@ -75,6 +87,8 @@ export function buildTransactionOperation(params: {
   spec: JsonObject;
   expectedResourceRevisionId?: string;
   partialNicRewire?: boolean;
+  sourceGhostDraftId?: string;
+  patchUpdate?: boolean;
 }): TransactionOperation {
   return create(TransactionOperationSchema, {
     operationId: params.operationId ?? crypto.randomUUID(),
@@ -85,6 +99,8 @@ export function buildTransactionOperation(params: {
     spec: params.spec,
     expectedResourceRevisionId: params.expectedResourceRevisionId ?? "",
     partialNicRewire: params.partialNicRewire ?? false,
+    sourceGhostDraftId: params.sourceGhostDraftId ?? "",
+    patchUpdate: params.patchUpdate ?? false,
   });
 }
 
@@ -93,6 +109,9 @@ export const useTransactionStore = createStore<TransactionState>((set, get) => (
   cartOpen: false,
   draftComment: "",
   draftQueue: [],
+  cartVersion: 0,
+  validatedCartVersion: null,
+  validatedTenantId: "",
   validating: false,
   committing: false,
   lastValidation: null,
@@ -108,58 +127,132 @@ export const useTransactionStore = createStore<TransactionState>((set, get) => (
   addToDraft: (op) =>
     set((state) => ({
       draftQueue: [...state.draftQueue, op],
-      activeGhostDraft: null,
+      cartVersion: state.cartVersion + 1,
+      validatedCartVersion: null,
+      validatedTenantId: "",
+      expectedHeadRevisionId: "",
+      executionOrderIds: [],
+      activeGhostDraft: state.activeGhostDraft
+        ? {
+            ...state.activeGhostDraft,
+            ghostConfirmed: false,
+            needsRevalidation: true,
+            headRevisionId: "",
+          }
+        : null,
       lastValidation: null,
       lastError: null,
     })),
 
   removeFromDraft: (operationId) =>
-    set((state) => ({
-      draftQueue: state.draftQueue.filter((item) => item.operationId !== operationId),
-      executionOrderIds: state.executionOrderIds.filter((id) => id !== operationId),
-      activeGhostDraft: null,
-      lastValidation: null,
-      lastError: null,
-    })),
+    set((state) => {
+      const nextQueue = state.draftQueue.filter((item) => item.operationId !== operationId);
+      const hasGhostOps = nextQueue.some((item) => Boolean(item.sourceGhostDraftId));
+      const nextGhost =
+        nextQueue.length === 0 || (state.activeGhostDraft && !hasGhostOps)
+          ? null
+          : state.activeGhostDraft
+            ? {
+                ...state.activeGhostDraft,
+                ghostConfirmed: false,
+                needsRevalidation: true,
+                headRevisionId: "",
+              }
+            : null;
+      return {
+        draftQueue: nextQueue,
+        cartVersion: state.cartVersion + 1,
+        validatedCartVersion: null,
+        validatedTenantId: "",
+        expectedHeadRevisionId: "",
+        executionOrderIds: [],
+        activeGhostDraft: nextGhost,
+        lastValidation: null,
+        lastError: null,
+      };
+    }),
 
   clearDraft: () =>
-    set({
+    set((state) => ({
       draftQueue: [],
       draftComment: "",
+      cartVersion: state.cartVersion + 1,
+      validatedCartVersion: null,
+      validatedTenantId: "",
       executionOrderIds: [],
       expectedHeadRevisionId: "",
       activeGhostDraft: null,
       lastValidation: null,
       lastError: null,
+    })),
+
+  clearValidation: () =>
+    set({
+      lastValidation: null,
+      validatedCartVersion: null,
+      validatedTenantId: "",
+      expectedHeadRevisionId: "",
+      lastError: null,
     }),
 
-  clearValidation: () => set({ lastValidation: null, lastError: null }),
+  stageGhostBlueprint: (resp, tenantId = "") => {
+    const ghostId = resp.ghostPreview?.ghostDraftId?.trim() ?? "";
+    if (!ghostId || resp.operations.length === 0 || !resp.validation?.valid) {
+      set({
+        lastError:
+          resp.validation?.results.find((r) => !r.passed)?.errorMessage ||
+          "Ghost blueprint failed dry-run validation or is missing ghost_draft_id",
+      });
+      return false;
+    }
 
-  stageGhostBlueprint: (resp) =>
+    const state = get();
+    const existingIds = new Set(state.draftQueue.map((op) => op.operationId));
+    const stampedOps = resp.operations.map((op) => {
+      let nextId = op.operationId || crypto.randomUUID();
+      if (existingIds.has(nextId)) {
+        nextId = `${nextId}-${crypto.randomUUID().slice(0, 8)}`;
+      }
+      existingIds.add(nextId);
+      return create(TransactionOperationSchema, {
+        ...op,
+        operationId: nextId,
+        sourceGhostDraftId: op.sourceGhostDraftId || ghostId,
+      });
+    });
+
+    const hadExisting = state.draftQueue.length > 0;
+    const mergedQueue = [...state.draftQueue, ...stampedOps];
+    const nextVersion = state.cartVersion + 1;
+    const initialHead =
+      resp.ghostPreview?.headRevisionId || resp.validation?.headRevisionId || "";
+
     set({
       mode: TransactionMode.STAGED,
       cartOpen: true,
-      draftComment: resp.comment || "Jev Ghost Blueprint",
-      draftQueue: [...resp.operations],
-      lastValidation: resp.validation ?? null,
-      expectedHeadRevisionId:
-        resp.ghostPreview?.headRevisionId || resp.validation?.headRevisionId || "",
-      executionOrderIds: resp.validation?.executionOrderIds ?? [],
-      activeGhostDraft: resp.ghostPreview
-        ? {
-            ghostDraftId: resp.ghostPreview.ghostDraftId,
-            operationsDigest: resp.ghostPreview.operationsDigest,
-            headRevisionId:
-              resp.ghostPreview.headRevisionId || resp.validation?.headRevisionId || "",
-            decisionSummary: resp.ghostPreview.decisionSummary,
-            engineSource: resp.engineSource,
-            modelId: resp.modelId,
-            fallbackReason: resp.fallbackReason,
-            ghostConfirmed: false,
-          }
-        : null,
+      draftComment: state.draftComment || resp.comment || "Jev Ghost Blueprint",
+      draftQueue: mergedQueue,
+      cartVersion: nextVersion,
+      lastValidation: hadExisting ? null : (resp.validation ?? null),
+      expectedHeadRevisionId: hadExisting ? "" : initialHead,
+      validatedCartVersion: hadExisting ? null : nextVersion,
+      validatedTenantId: hadExisting ? "" : tenantId,
+      executionOrderIds: hadExisting ? [] : (resp.validation?.executionOrderIds ?? []),
+      activeGhostDraft: {
+        ghostDraftId: ghostId,
+        operationsDigest: resp.ghostPreview?.operationsDigest ?? "",
+        headRevisionId: hadExisting ? "" : initialHead,
+        decisionSummary: resp.ghostPreview?.decisionSummary ?? "",
+        engineSource: resp.engineSource,
+        modelId: resp.modelId,
+        fallbackReason: resp.fallbackReason,
+        ghostConfirmed: false,
+        needsRevalidation: hadExisting,
+      },
       lastError: null,
-    }),
+    });
+    return true;
+  },
 
   setGhostConfirmed: (confirmed) =>
     set((state) => ({
@@ -170,7 +263,20 @@ export const useTransactionStore = createStore<TransactionState>((set, get) => (
 
   clearGhostDraft: () => set({ activeGhostDraft: null }),
 
-  validateOperations: async (ops, comment = "", modeOverride) => {
+  validateSingleOperation: async (ops, comment = "", modeOverride) => {
+    const reqMode = modeOverride ?? get().mode;
+    return transactionClient.validateTransaction({
+      mode: reqMode,
+      comment,
+      operations: ops,
+      ghostDraftId: "",
+    });
+  },
+
+  validateOperations: async (ops, comment = "", modeOverride, tenantId = "") => {
+    const reqSeq = ++cartValidationSeq;
+    const startVersion = get().cartVersion;
+    const activeGhost = get().activeGhostDraft;
     set({ validating: true, lastError: null });
     const reqMode = modeOverride ?? get().mode;
     try {
@@ -178,17 +284,40 @@ export const useTransactionStore = createStore<TransactionState>((set, get) => (
         mode: reqMode,
         comment,
         operations: ops,
+        ghostDraftId: activeGhost?.ghostDraftId ?? "",
       });
+      if (reqSeq !== cartValidationSeq || get().cartVersion !== startVersion) {
+        if (reqSeq === cartValidationSeq) {
+          set({ validating: false });
+        }
+        return response;
+      }
+      const nextGhost = activeGhost
+        ? {
+            ...activeGhost,
+            ghostDraftId: response.ghostDraftId || activeGhost.ghostDraftId,
+            operationsDigest: response.operationsDigest || activeGhost.operationsDigest,
+            headRevisionId: response.valid ? response.headRevisionId : "",
+            needsRevalidation: !response.valid,
+            ghostConfirmed: false,
+          }
+        : null;
+      const validWithHead = response.valid && Boolean(response.headRevisionId);
       set({
         validating: false,
         lastValidation: response,
-        expectedHeadRevisionId: response.headRevisionId || get().expectedHeadRevisionId,
+        expectedHeadRevisionId: validWithHead ? response.headRevisionId : "",
+        validatedCartVersion: validWithHead ? startVersion : null,
+        validatedTenantId: validWithHead ? tenantId : "",
         executionOrderIds: response.executionOrderIds,
+        activeGhostDraft: nextGhost,
       });
       return response;
     } catch (err) {
       const message = err instanceof Error ? err.message : "Validation request failed";
-      set({ validating: false, lastError: message });
+      if (reqSeq === cartValidationSeq) {
+        set({ validating: false, lastError: message });
+      }
       throw err;
     }
   },

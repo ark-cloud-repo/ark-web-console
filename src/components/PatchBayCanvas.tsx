@@ -19,13 +19,32 @@ import {
   TraceVerdict,
 } from "@ark/proto/ark/v1/network_pb";
 import { TransactionMode } from "@ark/proto/ark/v1/transaction_pb";
-import { networkClient } from "../api/client";
+import { networkClient, networkDiagnosticsClient, patchBayClient } from "../api/client";
 import { useClusterStore } from "../store/clusterStore";
 import { useTransactionStore } from "../store/transactionStore";
+
+interface FlowNicInfo {
+  nicName: string;
+  subnetId: string;
+  ipAddress: string;
+}
 
 interface ArkFlowNodeData extends Record<string, unknown> {
   raw: TopologyNode;
   highlightedVerdict?: TraceVerdict;
+  nics?: FlowNicInfo[];
+}
+
+function isVpcKind(kind: string): boolean {
+  return kind.toLowerCase().includes("vpc");
+}
+
+function isSubnetKind(kind: string): boolean {
+  return kind.toLowerCase().includes("subnet");
+}
+
+function isWorkloadKind(kind: string): boolean {
+  return !isVpcKind(kind) && !isSubnetKind(kind);
 }
 
 function nodeAccentColor(kind: string, verdict?: TraceVerdict): string {
@@ -35,26 +54,37 @@ function nodeAccentColor(kind: string, verdict?: TraceVerdict): string {
   if (verdict === TraceVerdict.DROP || verdict === TraceVerdict.REJECT || verdict === TraceVerdict.UNREACHABLE) {
     return "#f43f5e";
   }
-  const normalized = kind.toLowerCase();
-  if (normalized.includes("vpc")) return "#8b5cf6";
-  if (normalized.includes("subnet")) return "#a78bfa";
+  if (isVpcKind(kind)) return "#8b5cf6";
+  if (isSubnetKind(kind)) return "#a78bfa";
   return "#38bdf8";
 }
 
 function ArkTopologyNodeCard({ data }: NodeProps<Node<ArkFlowNodeData>>) {
   const raw = data.raw;
   const accent = nodeAccentColor(raw.kind, data.highlightedVerdict);
+  const vpc = isVpcKind(raw.kind);
+  const subnet = isSubnetKind(raw.kind);
+  const workload = !vpc && !subnet;
+  const nics =
+    data.nics && data.nics.length > 0
+      ? data.nics
+      : [{ nicName: "eth0", subnetId: raw.relations?.subnetId ?? "", ipAddress: raw.primaryAddr }];
+
   return (
     <div
       data-testid={`topo-node-${raw.id}`}
-      className="min-w-[180px] rounded-[4px] border bg-[#18181b] px-3 py-2 text-[#fafafa]"
+      className="relative min-w-[200px] rounded-[4px] border bg-[#18181b] px-3 py-2 text-[#fafafa]"
       style={{ borderColor: accent }}
     >
-      <Handle
-        type="target"
-        position={Position.Left}
-        className="!h-2 !w-2 !rounded-none !border-[#27272a] !bg-[#8b5cf6]"
-      />
+      {!vpc ? (
+        <Handle
+          id={subnet ? "subnet-in" : "wl-in"}
+          type="target"
+          position={Position.Left}
+          data-testid={subnet ? `subnet-handle-${raw.id}` : `wl-handle-${raw.id}`}
+          className="!h-2 !w-2 !rounded-none !border-[#27272a] !bg-[#8b5cf6]"
+        />
+      ) : null}
       <div className="flex items-center justify-between gap-2">
         <span
           className="mono-telemetry rounded-[4px] border px-1.5 py-0.5 text-[9px] uppercase"
@@ -75,11 +105,34 @@ function ArkTopologyNodeCard({ data }: NodeProps<Node<ArkFlowNodeData>>) {
       {raw.secondaryAddr ? (
         <div className="mono-telemetry text-[10px] text-[#a78bfa]">{raw.secondaryAddr}</div>
       ) : null}
-      <Handle
-        type="source"
-        position={Position.Right}
-        className="!h-2 !w-2 !rounded-none !border-[#27272a] !bg-[#38bdf8]"
-      />
+      {workload ? (
+        <div className="mt-1.5 space-y-1 border-t border-[#27272a] pt-1.5">
+          {nics.map((nic) => (
+            <div
+              key={nic.nicName}
+              className="mono-telemetry relative flex items-center justify-between pr-2 text-[10px] text-[#a1a1aa]"
+            >
+              <span className="text-[#fafafa]">{nic.nicName}</span>
+              <span>{nic.ipAddress || nic.subnetId}</span>
+              <Handle
+                id={`nic:${nic.nicName}`}
+                type="source"
+                position={Position.Right}
+                data-testid={`nic-handle-${raw.id}-${nic.nicName}`}
+                style={{ right: -15 }}
+                className="!h-2 !w-2 !rounded-none !border-[#27272a] !bg-[#38bdf8]"
+              />
+            </div>
+          ))}
+        </div>
+      ) : (
+        <Handle
+          id={vpc ? "vpc-out" : "subnet-out"}
+          type="source"
+          position={Position.Right}
+          className="!h-2 !w-2 !rounded-none !border-[#27272a] !bg-[#38bdf8]"
+        />
+      )}
     </div>
   );
 }
@@ -127,9 +180,23 @@ export function PatchBayCanvas() {
   const [tracing, setTracing] = useState(false);
   const [traceResult, setTraceResult] = useState<TracePacketResponse | null>(null);
   const [rewireWlId, setRewireWlId] = useState("");
+  const [rewireNicName, setRewireNicName] = useState("eth0");
   const [rewireSubnetId, setRewireSubnetId] = useState("");
   const [rewiring, setRewiring] = useState(false);
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+
+  const selectedRewireWorkload = useMemo(
+    () => workloads.find((w) => w.id === rewireWlId) ?? null,
+    [workloads, rewireWlId]
+  );
+
+  const selectedWorkloadNICs = useMemo(() => {
+    const nics = selectedRewireWorkload?.spec?.nics ?? [];
+    if (nics.length === 0) {
+      return [{ nicName: "eth0", subnetId: "", ipAddress: "" }];
+    }
+    return nics;
+  }, [selectedRewireWorkload]);
 
   useEffect(() => {
     if (!traceSrcId && workloads.length > 0) {
@@ -147,6 +214,12 @@ export function PatchBayCanvas() {
       setRewireSubnetId(subnets[0].id);
     }
   }, [workloads, subnets, traceSrcId, traceDstId, rewireWlId, rewireSubnetId]);
+
+  useEffect(() => {
+    if (selectedWorkloadNICs.length > 0 && !selectedWorkloadNICs.some((n) => n.nicName === rewireNicName)) {
+      setRewireNicName(selectedWorkloadNICs[0].nicName);
+    }
+  }, [selectedWorkloadNICs, rewireNicName]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -242,17 +315,38 @@ export function PatchBayCanvas() {
       });
     });
     workloadBucket.forEach((n, idx) => {
+      const matchedWl = workloads.find((w) => w.id === n.id || w.name === n.label);
+      const wlNICs: FlowNicInfo[] =
+        matchedWl?.spec?.nics && matchedWl.spec.nics.length > 0
+          ? matchedWl.spec.nics.map((nic) => ({
+              nicName: nic.nicName,
+              subnetId: nic.subnetId,
+              ipAddress: nic.ipAddress,
+            }))
+          : [
+              {
+                nicName: "eth0",
+                subnetId: n.relations?.subnetId ?? "",
+                ipAddress: n.primaryAddr,
+              },
+            ];
       builtNodes.push({
         id: n.id,
         type: "arkNode",
-        position: { x: 610, y: 40 + idx * 115 },
+        position: { x: 610, y: 40 + idx * 140 },
         data: {
           raw: n,
+          nics: wlNICs,
           highlightedVerdict:
             traversedNodeVerdicts.get(n.id) ?? traversedNodeVerdicts.get(n.label),
         },
       });
     });
+
+    const nodeById = new Map<string, TopologyNode>();
+    for (const n of rawNodes) {
+      nodeById.set(n.id, n);
+    }
 
     const verdictColor = traceResult
       ? traceVerdictMeta(traceResult.finalVerdict).color
@@ -261,10 +355,30 @@ export function PatchBayCanvas() {
     const builtEdges: Edge[] = rawEdges.map((e) => {
       const touched =
         traversedNodeVerdicts.has(e.sourceId) && traversedNodeVerdicts.has(e.targetId);
+      const srcRaw = nodeById.get(e.sourceId);
+      const dstRaw = nodeById.get(e.targetId);
+      const sourceHandle = srcRaw
+        ? isVpcKind(srcRaw.kind)
+          ? "vpc-out"
+          : isSubnetKind(srcRaw.kind)
+            ? "subnet-out"
+            : e.nicName
+              ? `nic:${e.nicName}`
+              : undefined
+        : undefined;
+      const targetHandle = dstRaw
+        ? isSubnetKind(dstRaw.kind)
+          ? "subnet-in"
+          : isWorkloadKind(dstRaw.kind)
+            ? "wl-in"
+            : undefined
+        : undefined;
       return {
         id: e.id,
         source: e.sourceId,
         target: e.targetId,
+        sourceHandle,
+        targetHandle,
         label: e.label || (e.nicName ? `${e.nicName} (vlan-${e.vlanId})` : undefined),
         animated: touched,
         style: {
@@ -283,16 +397,14 @@ export function PatchBayCanvas() {
     });
 
     return { flowNodes: builtNodes, flowEdges: builtEdges };
-  }, [topology, traversedNodeVerdicts, traceResult]);
+  }, [topology, workloads, traversedNodeVerdicts, traceResult]);
 
-  const executeRewire = async (workloadId: string, targetSubnetId: string) => {
-    if (!workloadId || !targetSubnetId) return;
+  const executeRewire = async (workloadId: string, targetSubnetId: string, nicName: string) => {
+    if (!workloadId || !targetSubnetId || !nicName) return;
     setRewiring(true);
     setFeedback(null);
     try {
-      const wl = workloads.find((w) => w.id === workloadId);
-      const nicName = wl?.spec?.nics[0]?.nicName || "eth0";
-      const res = await networkClient.rewireWorkloadNic({
+      const res = await patchBayClient.rewireWorkloadNic({
         tenantId: activeTenant,
         workloadId,
         nicName,
@@ -300,7 +412,17 @@ export function PatchBayCanvas() {
         mode: txMode,
         dryRunOnly: txMode === TransactionMode.STAGED,
       });
-      if (txMode === TransactionMode.STAGED && res.stagedOperation) {
+      if (txMode === TransactionMode.STAGED) {
+        if (!res.validation?.valid || !res.stagedOperation) {
+          const failed = res.validation?.results.find((r) => !r.passed);
+          setFeedback({
+            ok: false,
+            text:
+              failed?.errorMessage ||
+              "Staged NIC rewire validation failed; draft cart unchanged",
+          });
+          return;
+        }
         addToDraft(res.stagedOperation);
         setCartOpen(true);
         setFeedback({
@@ -338,12 +460,31 @@ export function PatchBayCanvas() {
     const srcNode = rawNodes.find((n) => n.id === connection.source);
     const dstNode = rawNodes.find((n) => n.id === connection.target);
     if (!srcNode || !dstNode) return;
-    const srcIsWl = !srcNode.kind.includes("subnet") && !srcNode.kind.includes("vpc");
-    const dstIsSub = dstNode.kind.includes("subnet");
+
+    const srcIsWl = isWorkloadKind(srcNode.kind);
+    const dstIsWl = isWorkloadKind(dstNode.kind);
+    const srcIsSub = isSubnetKind(srcNode.kind);
+    const dstIsSub = isSubnetKind(dstNode.kind);
+
     if (srcIsWl && dstIsSub) {
-      void executeRewire(srcNode.id, dstNode.id);
-    } else if (!srcIsWl && srcNode.kind.includes("subnet")) {
-      void executeRewire(dstNode.id, srcNode.id);
+      const handleId = connection.sourceHandle ?? "";
+      if (!handleId.startsWith("nic:")) {
+        setFeedback({ ok: false, text: "Select a specific NIC handle to rewire" });
+        return;
+      }
+      void executeRewire(srcNode.id, dstNode.id, handleId.slice(4));
+    } else if (srcIsSub && dstIsWl) {
+      const handleId = connection.targetHandle ?? "";
+      if (!handleId.startsWith("nic:")) {
+        setFeedback({ ok: false, text: "Select a specific NIC handle to rewire" });
+        return;
+      }
+      void executeRewire(dstNode.id, srcNode.id, handleId.slice(4));
+    } else {
+      setFeedback({
+        ok: false,
+        text: "Invalid patch connection: connect a workload NIC handle to a subnet",
+      });
     }
   };
 
@@ -353,7 +494,7 @@ export function PatchBayCanvas() {
     setFeedback(null);
     try {
       const dstWl = workloads.find((w) => w.id === traceDstId);
-      const res = await networkClient.tracePacket({
+      const res = await networkDiagnosticsClient.tracePacket({
         tenantId: activeTenant,
         sourceWorkloadId: traceSrcId,
         sourceNicName: "eth0",
@@ -416,6 +557,19 @@ export function PatchBayCanvas() {
               ))}
             </select>
             <select
+              aria-label="NIC to rewire"
+              data-testid="patchbay-rewire-nic"
+              value={rewireNicName}
+              onChange={(e) => setRewireNicName(e.target.value)}
+              className="mono-telemetry h-7 rounded-[4px] border border-[#27272a] bg-[#09090b] px-2 text-[11px] text-[#fafafa]"
+            >
+              {selectedWorkloadNICs.map((nic) => (
+                <option key={nic.nicName} value={nic.nicName}>
+                  {nic.nicName}
+                </option>
+              ))}
+            </select>
+            <select
               aria-label="Target subnet for rewire"
               data-testid="patchbay-rewire-subnet"
               value={rewireSubnetId}
@@ -431,8 +585,8 @@ export function PatchBayCanvas() {
             <button
               type="button"
               data-testid="patchbay-rewire-btn"
-              disabled={rewiring || !rewireWlId || !rewireSubnetId}
-              onClick={() => void executeRewire(rewireWlId, rewireSubnetId)}
+              disabled={rewiring || !rewireWlId || !rewireSubnetId || !rewireNicName}
+              onClick={() => void executeRewire(rewireWlId, rewireSubnetId, rewireNicName)}
               className="inline-flex h-7 items-center gap-1 rounded-[4px] border border-[#8b5cf6] bg-[#8b5cf6]/20 px-2.5 text-[11px] font-medium text-[#fafafa] hover:bg-[#8b5cf6] disabled:opacity-40"
             >
               <Shuffle className="h-3 w-3" />

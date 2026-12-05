@@ -4,7 +4,7 @@ import {
   type CompileIntentResponse,
   DecisionEngineSource,
 } from "@ark/proto/ark/v1/transaction_pb";
-import { transactionClient } from "../api/client";
+import { intentClient } from "../api/client";
 import { type CoreNav, useClusterStore } from "../store/clusterStore";
 import { useTransactionStore } from "../store/transactionStore";
 import { operationActionLabel, resourceKindLabel } from "../utils/format";
@@ -64,10 +64,16 @@ export function QuickJumperModal() {
     setCompileError(null);
     setGhostResponse(null);
     try {
-      const res = await transactionClient.compileIntent({
+      const res = await intentClient.compileIntent({
         tenantId: activeTenant,
         prompt: trimmed,
       });
+      if (!res.validation?.valid || !res.ghostPreview?.ghostDraftId) {
+        const failedMsg =
+          res.validation?.results.find((r) => !r.passed)?.errorMessage ||
+          "Ghost compile failed dry-run validation or did not issue ghost_draft_id";
+        setCompileError(failedMsg);
+      }
       setGhostResponse(res);
     } catch (err) {
       setCompileError(err instanceof Error ? err.message : "Failed to compile intent");
@@ -352,11 +358,17 @@ export function QuickJumperModal() {
                 <button
                   type="button"
                   data-testid="jev-stage-btn"
+                  disabled={
+                    !ghostResponse.ghostPreview?.ghostDraftId ||
+                    !ghostResponse.validation?.valid ||
+                    ghostResponse.operations.length === 0
+                  }
                   onClick={() => {
-                    stageGhostBlueprint(ghostResponse);
-                    setOpen(false);
+                    if (stageGhostBlueprint(ghostResponse, activeTenant)) {
+                      setOpen(false);
+                    }
                   }}
-                  className="mt-3 flex h-8 w-full items-center justify-center gap-1.5 rounded-[4px] bg-[#8b5cf6] px-3 text-[12px] font-medium text-[#fafafa] hover:bg-[#a78bfa]"
+                  className="mt-3 flex h-8 w-full items-center justify-center gap-1.5 rounded-[4px] bg-[#8b5cf6] px-3 text-[12px] font-medium text-[#fafafa] hover:bg-[#a78bfa] disabled:opacity-40"
                 >
                   Stage Ghost Blueprint to Draft Cart
                 </button>

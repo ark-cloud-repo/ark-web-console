@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { Clock, RotateCcw, Sparkles, X } from "lucide-react";
 import {
   type ActivityEvent,
@@ -7,7 +7,7 @@ import {
   type RollbackImpact,
   SnapshotDiffState,
 } from "@ark/proto/ark/v1/activity_pb";
-import { activityClient } from "../api/client";
+import { activityClient, timeMachineClient } from "../api/client";
 import { useClusterStore } from "../store/clusterStore";
 import {
   actionBadgeColors,
@@ -73,32 +73,18 @@ export function AuditHistoryModal() {
   const [simulatingCherryPick, setSimulatingCherryPick] = useState(false);
   const [executingCherryPick, setExecutingCherryPick] = useState(false);
 
+  const snapshotAbortRef = useRef<AbortController | null>(null);
+  const snapshotSeqRef = useRef(0);
+  const simAbortRef = useRef<AbortController | null>(null);
+  const simSeqRef = useRef(0);
+
   const orderedTimeline = useMemo(
     () => [...activities].reverse(),
     [activities]
   );
 
-  const loadSnapshotForIndex = useCallback(
-    async (index: number) => {
-      const entry = orderedTimeline[index];
-      if (!entry) return;
-      setLoadingSnapshot(true);
-      setError(null);
-      setCherryPickImpact(null);
-      try {
-        const res = await activityClient.getRevisionSnapshot({
-          tenantId: activeTenant,
-          revisionId: entry.revisionId,
-        });
-        setSnapshot(res);
-      } catch (err) {
-        setError(err instanceof Error ? err.message : "Failed to load point-in-time state");
-      } finally {
-        setLoadingSnapshot(false);
-      }
-    },
-    [activeTenant, orderedTimeline]
-  );
+  const selectedTimelineEntry = orderedTimeline[sliderIndex] ?? null;
+  const selectedRevId = selectedTimelineEntry?.revisionId ?? "";
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -118,10 +104,54 @@ export function AuditHistoryModal() {
   }, [open, activities, selectedActivityId, orderedTimeline.length]);
 
   useEffect(() => {
-    if (open && auditTab === "timemachine" && orderedTimeline.length > 0) {
-      void loadSnapshotForIndex(sliderIndex);
+    snapshotAbortRef.current?.abort();
+    simAbortRef.current?.abort();
+    const reqSeq = ++snapshotSeqRef.current;
+    simSeqRef.current++;
+    setCherryPickImpact(null);
+    setSimulatingCherryPick(false);
+    setSnapshot(null);
+    setError(null);
+
+    if (!open || auditTab !== "timemachine" || !selectedRevId) {
+      setLoadingSnapshot(false);
+      return;
     }
-  }, [open, auditTab, sliderIndex, orderedTimeline.length, loadSnapshotForIndex]);
+
+    const controller = new AbortController();
+    snapshotAbortRef.current = controller;
+    setLoadingSnapshot(true);
+
+    void (async () => {
+      try {
+        const res = await activityClient.getRevisionSnapshot(
+          {
+            tenantId: activeTenant,
+            revisionId: selectedRevId,
+          },
+          { signal: controller.signal }
+        );
+        if (controller.signal.aborted || reqSeq !== snapshotSeqRef.current) {
+          return;
+        }
+        setSnapshot(res);
+      } catch (err) {
+        if (controller.signal.aborted || reqSeq !== snapshotSeqRef.current) {
+          return;
+        }
+        setError(err instanceof Error ? err.message : "Failed to load point-in-time state");
+      } finally {
+        if (!controller.signal.aborted && reqSeq === snapshotSeqRef.current) {
+          setLoadingSnapshot(false);
+        }
+      }
+    })();
+
+    return () => {
+      controller.abort();
+      simAbortRef.current?.abort();
+    };
+  }, [open, auditTab, activeTenant, selectedRevId]);
 
   const selectedActivity: ActivityEvent | undefined =
     activities.find((a) => a.id === selectedActivityId) ?? activities[0];
@@ -166,31 +196,59 @@ export function AuditHistoryModal() {
   };
 
   const handleSimulateCherryPick = async (resourceKind: string, targetName: string) => {
-    if (!snapshot) return;
+    if (!selectedRevId || !snapshot || snapshot.revisionId !== selectedRevId) return;
+    simAbortRef.current?.abort();
+    const controller = new AbortController();
+    simAbortRef.current = controller;
+    const reqSeq = ++simSeqRef.current;
+    const reqRev = selectedRevId;
     setSimulatingCherryPick(true);
     setError(null);
     setCherryPickImpact(null);
     try {
-      const res = await activityClient.simulateCherryPickRestore({
-        tenantId: activeTenant,
-        sourceRevisionId: snapshot.revisionId,
-        resourceKind,
-        targetName,
-      });
+      const res = await timeMachineClient.simulateCherryPickRestore(
+        {
+          tenantId: activeTenant,
+          sourceRevisionId: reqRev,
+          resourceKind,
+          targetName,
+        },
+        { signal: controller.signal }
+      );
+      if (controller.signal.aborted || reqSeq !== simSeqRef.current) {
+        return;
+      }
       setCherryPickImpact(res.impact ?? null);
     } catch (err) {
+      if (controller.signal.aborted || reqSeq !== simSeqRef.current) {
+        return;
+      }
       setError(err instanceof Error ? err.message : "Restore simulation failed");
     } finally {
-      setSimulatingCherryPick(false);
+      if (!controller.signal.aborted && reqSeq === simSeqRef.current) {
+        setSimulatingCherryPick(false);
+      }
     }
   };
 
+  const restoreReady =
+    Boolean(selectedRevId) &&
+    Boolean(snapshot && snapshot.revisionId === selectedRevId) &&
+    Boolean(
+      cherryPickImpact &&
+        cherryPickImpact.safeDryRunPassed &&
+        cherryPickImpact.sourceRevisionId === selectedRevId
+    ) &&
+    !loadingSnapshot &&
+    !simulatingCherryPick &&
+    !executingCherryPick;
+
   const handleExecuteCherryPick = async () => {
-    if (!cherryPickImpact) return;
+    if (!restoreReady || !cherryPickImpact) return;
     setExecutingCherryPick(true);
     setError(null);
     try {
-      const res = await activityClient.executeCherryPickRestore({
+      const res = await timeMachineClient.executeCherryPickRestore({
         tenantId: activeTenant,
         sourceRevisionId: cherryPickImpact.sourceRevisionId,
         expectedHeadRevisionId: cherryPickImpact.headRevisionId,
@@ -310,7 +368,6 @@ export function AuditHistoryModal() {
                 onChange={(e) => {
                   const next = Number.parseInt(e.target.value, 10) || 0;
                   setSliderIndex(next);
-                  void loadSnapshotForIndex(next);
                 }}
                 className="mt-3 w-full accent-[#8b5cf6]"
               />
@@ -475,9 +532,7 @@ export function AuditHistoryModal() {
                     <button
                       type="button"
                       data-testid="cherrypick-exec-btn"
-                      disabled={
-                        executingCherryPick || !cherryPickImpact.safeDryRunPassed
-                      }
+                      disabled={!restoreReady}
                       onClick={() => void handleExecuteCherryPick()}
                       className="mt-auto flex h-8 w-full items-center justify-center gap-1.5 rounded-[4px] bg-[#8b5cf6] px-3 text-[12px] font-medium text-[#fafafa] hover:bg-[#a78bfa] disabled:opacity-40"
                     >

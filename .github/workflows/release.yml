@@ -32,6 +32,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: ark-cloud-repo/ark-proto
+          ref: ${{ github.event_name == 'pull_request' && '69a7acc21dea083c337ce3a23752dcce96a53b20' || 'main' }}
           path: ark-proto
 
       - name: Setup Node.js
