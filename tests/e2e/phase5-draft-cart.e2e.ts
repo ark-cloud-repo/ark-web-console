@@ -29,6 +29,7 @@ interface Phase5MockState {
   workloads: Array<Record<string, unknown>>;
   vpcs: Array<Record<string, unknown>>;
   subnets: Array<Record<string, unknown>>;
+  volumes: Array<Record<string, unknown>>;
   activities: Array<Record<string, unknown>>;
   lastCommitPayload: Record<string, unknown> | null;
   lastValidatePayload: Record<string, unknown> | null;
@@ -259,6 +260,7 @@ function createPhase5State(): Phase5MockState {
         synced: true,
       },
     ],
+    volumes: [],
     nodes: [
       {
         name: "ark-node-01",
@@ -451,11 +453,24 @@ async function mountPhase5Mocks(browser: Browser, state: Phase5MockState) {
       return;
     }
     if (url.endsWith("StorageService/ListStoragePools")) {
-      await ok({ pools: [] });
+      await ok({
+        pools: [
+          {
+            name: "local-path",
+            csiDriver: "rancher.io/local-path",
+            totalBytes: "107374182400",
+            usedBytes: "21474836480",
+            defaultPool: true,
+            supportsRwx: false,
+          },
+        ],
+      });
       return;
     }
     if (url.endsWith("StorageService/ListVolumes")) {
-      await ok({ volumes: [] });
+      await ok({
+        volumes: state.volumes.filter((v) => String(v.tenantId || "prod-core") === reqTenant),
+      });
       return;
     }
     if (url.endsWith("NodeService/ListNodes")) {
@@ -882,6 +897,17 @@ async function mountPhase5Mocks(browser: Browser, state: Phase5MockState) {
             allocatedIps: 0,
             totalIps: 253,
             synced: true,
+          });
+        } else if (Number(op.kind) === 6) {
+          state.volumes.push({
+            id: `vol-${op.targetName}`,
+            tenantId: opTenant,
+            name: String(op.targetName),
+            poolName: String(spec.pool_name ?? "local-path"),
+            sizeGib: String(spec.size_gib ?? 100),
+            accessMode: 1,
+            attachedWorkloadId: "",
+            status: 2,
           });
         } else {
           state.workloads.unshift({
@@ -1397,5 +1423,87 @@ describe("Ark Phase 5 Draft Cart & Patch-Bay Console", () => {
     await expect(screen.getByTestId("sync-status-pill")).not.toContainText("rev-005");
     await expect(screen.getByTestId("sync-status-pill")).toContainText("rev-st");
     await expect(screen.getByRole("cell", "vm-imm-ok")).toHaveCount(0);
+  });
+
+  test("ignores delayed NetworksView subnet blur validation and immediate commit failure/success across open-drawer tenant switch", async ({ screen }) => {
+    await screen.getByRole("button", /^Networks/).tap();
+    await screen.getByRole("button", "New Subnet").tap();
+    await screen.getByTestId("create-subnet-drawer").waitFor();
+
+    await screen.getByLabel("Subnet Name").fill("sub-prod-blur");
+    state.delayNextValidateMs = 500;
+    state.failNextValidateMessage = "Simulated delayed subnet blur error";
+    await screen.getByLabel("VLAN ID").tap();
+    await screen.getByLabel("Active Tenant").selectOption({ value: "staging-edge" });
+
+    await expect(screen.getByTestId("subnet-validation-banner")).toContainText(
+      "Blur field to run CIDR/VLAN conflict check."
+    );
+    await new Promise((resolve) => setTimeout(resolve, 650));
+    await expect(screen.getByTestId("create-subnet-drawer")).toBeVisible();
+    await expect(screen.getByTestId("subnet-validation-banner")).not.toContainText(
+      "Simulated delayed subnet blur error"
+    );
+
+    await screen.getByLabel("Active Tenant").selectOption({ value: "prod-core" });
+    await screen.getByLabel("Subnet Name").fill("sub-prod-fail");
+    state.delayNextCommitMs = 500;
+    state.failNextCommitMessage = "Simulated delayed subnet commit error";
+    await screen.getByRole("button", "Create Subnet").tap();
+    await screen.getByLabel("Active Tenant").selectOption({ value: "staging-edge" });
+
+    await new Promise((resolve) => setTimeout(resolve, 650));
+    await expect(screen.getByTestId("create-subnet-drawer")).toBeVisible();
+    await expect(screen.getByTestId("subnet-validation-banner")).not.toContainText(
+      "Simulated delayed subnet commit error"
+    );
+
+    await screen.getByLabel("Active Tenant").selectOption({ value: "prod-core" });
+    await screen.getByLabel("Subnet Name").fill("sub-prod-ok");
+    state.delayNextCommitMs = 500;
+    state.delayRefreshMsByTenant["staging-edge"] = 0;
+    await screen.getByRole("button", "Create Subnet").tap();
+    await screen.getByLabel("Active Tenant").selectOption({ value: "staging-edge" });
+    await screen.getByLabel("Subnet Name").fill("sub-stage-kept");
+
+    await new Promise((resolve) => setTimeout(resolve, 650));
+    await expect(screen.getByTestId("create-subnet-drawer")).toBeVisible();
+    await expect(screen.getByLabel("Subnet Name")).toHaveValue("sub-stage-kept");
+    await expect(screen.getByTestId("sync-status-pill")).not.toContainText("rev-005");
+    await expect(screen.getByTestId("sync-status-pill")).toContainText("rev-st");
+    await expect(screen.getByRole("cell", "sub-prod-ok")).toHaveCount(0);
+  });
+
+  test("ignores delayed StorageView volume immediate commit failure and success across open-drawer tenant switch", async ({ screen }) => {
+    await screen.getByRole("button", /^Storage/).tap();
+    await screen.getByRole("button", "New Volume").tap();
+    await screen.getByTestId("create-volume-drawer").waitFor();
+
+    await screen.getByLabel("Volume Name").fill("vol-prod-fail");
+    state.delayNextCommitMs = 500;
+    state.failNextCommitMessage = "Simulated delayed volume commit error";
+    await screen.getByRole("button", "Create Volume").tap();
+    await screen.getByLabel("Active Tenant").selectOption({ value: "staging-edge" });
+
+    await new Promise((resolve) => setTimeout(resolve, 650));
+    await expect(screen.getByTestId("create-volume-drawer")).toBeVisible();
+    await expect(screen.getByTestId("volume-validation-banner")).not.toContainText(
+      "Simulated delayed volume commit error"
+    );
+
+    await screen.getByLabel("Active Tenant").selectOption({ value: "prod-core" });
+    await screen.getByLabel("Volume Name").fill("vol-prod-ok");
+    state.delayNextCommitMs = 500;
+    state.delayRefreshMsByTenant["staging-edge"] = 0;
+    await screen.getByRole("button", "Create Volume").tap();
+    await screen.getByLabel("Active Tenant").selectOption({ value: "staging-edge" });
+    await screen.getByLabel("Volume Name").fill("vol-stage-kept");
+
+    await new Promise((resolve) => setTimeout(resolve, 650));
+    await expect(screen.getByTestId("create-volume-drawer")).toBeVisible();
+    await expect(screen.getByLabel("Volume Name")).toHaveValue("vol-stage-kept");
+    await expect(screen.getByTestId("sync-status-pill")).not.toContainText("rev-005");
+    await expect(screen.getByTestId("sync-status-pill")).toContainText("rev-st");
+    await expect(screen.getByRole("cell", "vol-prod-ok")).toHaveCount(0);
   });
 });
