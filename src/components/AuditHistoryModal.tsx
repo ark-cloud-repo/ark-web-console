@@ -83,6 +83,8 @@ export function AuditHistoryModal() {
   const snapshotSeqRef = useRef(0);
   const simAbortRef = useRef<AbortController | null>(null);
   const simSeqRef = useRef(0);
+  const rollbackSeqRef = useRef(0);
+  const execSeqRef = useRef(0);
 
   const orderedTimeline = useMemo(
     () => [...activities].reverse(),
@@ -111,7 +113,20 @@ export function AuditHistoryModal() {
 
   useEffect(() => {
     setRestoreUnavailable(false);
-  }, [open, activeTenant]);
+    rollbackSeqRef.current += 1;
+    execSeqRef.current += 1;
+    setSimulating(false);
+    setRollingBack(false);
+    setExecutingCherryPick(false);
+    setImpact(null);
+    setCherryPickImpact(null);
+    setError(null);
+    setSelectedActivityId(null);
+  }, [activeTenant]);
+
+  useEffect(() => {
+    setRestoreUnavailable(false);
+  }, [open]);
 
   useEffect(() => {
     snapshotAbortRef.current?.abort();
@@ -173,41 +188,74 @@ export function AuditHistoryModal() {
     activities.find((a) => a.id === selectedActivityId) ?? activities[0];
 
   const handleSimulate = async (activityId: string) => {
+    const requestTenant = activeTenant;
+    const reqSeq = ++rollbackSeqRef.current;
     setSelectedActivityId(activityId);
     setSimulating(true);
     setError(null);
     setImpact(null);
     try {
       const res = await activityClient.simulateRollback({
-        tenantId: activeTenant,
+        tenantId: requestTenant,
         activityId,
       });
+      if (
+        useClusterStore.getState().activeTenant !== requestTenant ||
+        reqSeq !== rollbackSeqRef.current
+      ) {
+        return;
+      }
       setImpact(res.impact ?? null);
     } catch (err) {
+      if (
+        useClusterStore.getState().activeTenant !== requestTenant ||
+        reqSeq !== rollbackSeqRef.current
+      ) {
+        return;
+      }
       setError(err instanceof Error ? err.message : "Rollback simulation failed");
     } finally {
-      setSimulating(false);
+      if (reqSeq === rollbackSeqRef.current) {
+        setSimulating(false);
+      }
     }
   };
 
   const handleExecuteRollback = async (activityId: string) => {
+    const requestTenant = activeTenant;
+    const reqSeq = ++rollbackSeqRef.current;
     setRollingBack(true);
     setError(null);
     try {
       const res = await activityClient.executeRollback({
-        tenantId: activeTenant,
+        tenantId: requestTenant,
         activityId,
       });
+      if (
+        useClusterStore.getState().activeTenant !== requestTenant ||
+        reqSeq !== rollbackSeqRef.current
+      ) {
+        return;
+      }
       applyMutationReceipt(
         res.revision ? { revision: res.revision, activityId: res.rollbackEvent?.id ?? "" } as never : undefined,
-        res.rollbackEvent
+        res.rollbackEvent,
+        requestTenant
       );
       setImpact(null);
       await refreshAll();
     } catch (err) {
+      if (
+        useClusterStore.getState().activeTenant !== requestTenant ||
+        reqSeq !== rollbackSeqRef.current
+      ) {
+        return;
+      }
       setError(err instanceof Error ? err.message : "Rollback execution failed");
     } finally {
-      setRollingBack(false);
+      if (reqSeq === rollbackSeqRef.current) {
+        setRollingBack(false);
+      }
     }
   };
 
@@ -268,20 +316,34 @@ export function AuditHistoryModal() {
 
   const handleExecuteCherryPick = async () => {
     if (!restoreReady || !cherryPickImpact) return;
+    const requestTenant = activeTenant;
+    const reqSeq = ++execSeqRef.current;
     setExecutingCherryPick(true);
     setError(null);
     try {
       const res = await timeMachineClient.executeCherryPickRestore({
-        tenantId: activeTenant,
+        tenantId: requestTenant,
         sourceRevisionId: cherryPickImpact.sourceRevisionId,
         expectedHeadRevisionId: cherryPickImpact.headRevisionId,
         resourceKind: cherryPickImpact.resourceKind,
         targetName: cherryPickImpact.targetName,
       });
-      applyMutationReceipt(res.receipt, res.restoreEvent);
+      if (
+        useClusterStore.getState().activeTenant !== requestTenant ||
+        reqSeq !== execSeqRef.current
+      ) {
+        return;
+      }
+      applyMutationReceipt(res.receipt, res.restoreEvent, requestTenant);
       setCherryPickImpact(null);
       await refreshAll();
     } catch (err) {
+      if (
+        useClusterStore.getState().activeTenant !== requestTenant ||
+        reqSeq !== execSeqRef.current
+      ) {
+        return;
+      }
       if (isUnimplementedError(err)) {
         setRestoreUnavailable(true);
         setCherryPickImpact(null);
@@ -290,7 +352,9 @@ export function AuditHistoryModal() {
       }
       setError(err instanceof Error ? err.message : "Resource restore failed");
     } finally {
-      setExecutingCherryPick(false);
+      if (reqSeq === execSeqRef.current) {
+        setExecutingCherryPick(false);
+      }
     }
   };
 

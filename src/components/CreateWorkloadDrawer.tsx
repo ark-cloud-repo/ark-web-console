@@ -177,10 +177,14 @@ export function CreateWorkloadDrawer() {
         return;
       }
 
+      const requestTenant = activeTenant;
       const committed = await commitTransaction([op], `Create workload ${name.trim()}`, {
-        tenantId: activeTenant,
+        tenantId: requestTenant,
       });
-      applyMutationReceipt(committed.receipt, committed.activity);
+      if (useClusterStore.getState().activeTenant !== requestTenant) {
+        return;
+      }
+      applyMutationReceipt(committed.receipt, committed.activity, requestTenant);
       await refreshAll();
       setName("");
       setStaticIp("");

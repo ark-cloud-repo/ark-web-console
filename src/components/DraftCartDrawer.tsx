@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { Check, Layers, ShieldAlert, Sparkles, Trash2, X } from "lucide-react";
 import { DecisionEngineSource, TransactionMode } from "@ark/proto/ark/v1/transaction_pb";
 import { useClusterStore } from "../store/clusterStore";
@@ -33,9 +33,11 @@ export function DraftCartDrawer() {
   const storeError = useTransactionStore((s) => s.lastError);
 
   const headingId = useId();
+  const actionSeqRef = useRef(0);
   const [submitError, setSubmitError] = useState<string | null>(null);
 
   useEffect(() => {
+    actionSeqRef.current += 1;
     setSubmitError(null);
   }, [activeTenant]);
 
@@ -74,8 +76,10 @@ export function DraftCartDrawer() {
 
   const handleValidate = async () => {
     if (draftQueue.length === 0) return;
+    const requestTenant = activeTenant;
+    const reqSeq = ++actionSeqRef.current;
     if (hasCrossTenantOp) {
-      setSubmitError(`Draft Cart contains operations from another tenant (expected ${activeTenant}).`);
+      setSubmitError(`Draft Cart contains operations from another tenant (expected ${requestTenant}).`);
       return;
     }
     setSubmitError(null);
@@ -84,17 +88,25 @@ export function DraftCartDrawer() {
         draftQueue,
         draftComment.trim() || `Staged batch (${draftQueue.length} ops)`,
         TransactionMode.STAGED,
-        activeTenant
+        requestTenant
       );
     } catch (err) {
+      if (
+        useClusterStore.getState().activeTenant !== requestTenant ||
+        reqSeq !== actionSeqRef.current
+      ) {
+        return;
+      }
       setSubmitError(err instanceof Error ? err.message : "Batch validation failed");
     }
   };
 
   const handleCommit = async () => {
     if (draftQueue.length === 0) return;
+    const requestTenant = activeTenant;
+    const reqSeq = ++actionSeqRef.current;
     if (hasCrossTenantOp) {
-      setSubmitError(`Cross-tenant commit blocked: operations do not match active tenant ${activeTenant}.`);
+      setSubmitError(`Cross-tenant commit blocked: operations do not match active tenant ${requestTenant}.`);
       return;
     }
     if (!validationCurrent) {
@@ -119,7 +131,7 @@ export function DraftCartDrawer() {
         draftComment.trim() || `Commit staged batch (${opsToCommit.length} ops)`,
         {
           mode: TransactionMode.STAGED,
-          tenantId: activeTenant,
+          tenantId: requestTenant,
           expectedHeadRevisionId,
           ghostDraftId: activeGhostDraft?.ghostDraftId ?? "",
           ghostConfirmed: Boolean(activeGhostDraft?.ghostConfirmed),
@@ -127,9 +139,21 @@ export function DraftCartDrawer() {
           submittedLocalIds,
         }
       );
-      applyMutationReceipt(res.receipt, res.activity);
+      if (
+        useClusterStore.getState().activeTenant !== requestTenant ||
+        reqSeq !== actionSeqRef.current
+      ) {
+        return;
+      }
+      applyMutationReceipt(res.receipt, res.activity, requestTenant);
       await refreshAll();
     } catch (err) {
+      if (
+        useClusterStore.getState().activeTenant !== requestTenant ||
+        reqSeq !== actionSeqRef.current
+      ) {
+        return;
+      }
       setSubmitError(err instanceof Error ? err.message : "Batch commit failed");
     }
   };

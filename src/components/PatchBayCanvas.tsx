@@ -527,7 +527,7 @@ export function PatchBayCanvas() {
           text: `Staged NIC rewire (${nicName} -> ${targetSubnetId}, IP ${res.allocatedIp})`,
         });
       } else {
-        applyMutationReceipt(res.receipt);
+        applyMutationReceipt(res.receipt, undefined, reqTenant);
         const updatedTopo = await networkClient.getTopology(
           {
             tenantId: reqTenant,

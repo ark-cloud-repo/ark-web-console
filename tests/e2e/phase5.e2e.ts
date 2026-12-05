@@ -35,6 +35,13 @@ interface Phase5MockState {
   lastRewirePayload: Record<string, unknown> | null;
   delayRev002Ms: number;
   delayNextCommitMs: number;
+  delayGetTopologyMsByTenant: Record<string, number>;
+  delayRewireMsByTenant: Record<string, number>;
+  delayRefreshMsByTenant: Record<string, number>;
+  delayExecuteRestoreMsByTenant: Record<string, number>;
+  rewireCalls: Array<Record<string, unknown>>;
+  simulateCherryPickUnimplemented: boolean;
+  failNextCommitMessage: string;
   failNextStagedRewire: boolean;
   nodes: Array<Record<string, unknown>>;
   rewired: boolean;
@@ -54,6 +61,13 @@ function createPhase5State(): Phase5MockState {
     lastRewirePayload: null,
     delayRev002Ms: 0,
     delayNextCommitMs: 0,
+    delayGetTopologyMsByTenant: {},
+    delayRewireMsByTenant: {},
+    delayRefreshMsByTenant: {},
+    delayExecuteRestoreMsByTenant: {},
+    rewireCalls: [],
+    simulateCherryPickUnimplemented: false,
+    failNextCommitMessage: "",
     failNextStagedRewire: false,
     rewired: false,
     restored: false,
@@ -322,11 +336,25 @@ async function mountPhase5Mocks(browser: Browser, state: Phase5MockState) {
     }
     const url = route.request.url;
     let body: Record<string, unknown> = {};
-    try {
-      body = JSON.parse(route.request.postData ?? "{}") as Record<string, unknown>;
-    } catch {
-      body = {};
-    }
+    const parseBody = () => {
+      if (route.request.postData) {
+        try {
+          return JSON.parse(route.request.postData) as Record<string, unknown>;
+        } catch {
+          const raw = route.request.postData;
+          const idx = raw.indexOf("{");
+          if (idx >= 0) {
+            try {
+              return JSON.parse(raw.slice(idx)) as Record<string, unknown>;
+            } catch {
+            }
+          }
+        }
+      }
+      return {};
+    };
+    body = parseBody();
+    const reqTenant = String(body.tenantId || "prod-core");
 
     const ok = async (payload: unknown) => {
       await route.fulfill({
@@ -337,58 +365,68 @@ async function mountPhase5Mocks(browser: Browser, state: Phase5MockState) {
       });
     };
 
-    const currentTopology = () => ({
-      nodes: [
-        {
-          id: "vpc-prod",
-          kind: "vpc",
-          label: "vpc-prod",
-          primaryAddr: "10.20.0.0/16",
-          secondaryAddr: "",
-          status: "synced",
-          metadata: {},
-        },
-        ...state.subnets.map((s) => ({
-          id: String(s.id),
-          kind: "subnet",
-          label: String(s.name),
-          primaryAddr: String(s.cidrBlock),
-          secondaryAddr: `vlan-${s.vlanId}`,
-          status: "synced",
-          metadata: {},
-          relations: { vpcId: String(s.vpcId), subnetId: String(s.id) },
-        })),
-        ...state.workloads.map((w) => {
-          const spec = w.spec as { nics?: Array<{ subnetId?: string; ipAddress?: string }> };
+    const currentTopology = (tenantId: string) => {
+      const tenantVpcs = state.vpcs.filter((v) => String(v.tenantId || "prod-core") === tenantId);
+      const tenantSubnets = state.subnets.filter((s) => String(s.tenantId || "prod-core") === tenantId);
+      const tenantWorkloads = state.workloads.filter((w) => String(w.tenantId || "prod-core") === tenantId);
+      const defaultVpcId = String(tenantVpcs[0]?.id ?? "vpc-prod");
+      const defaultSubId = String(tenantSubnets[0]?.id ?? "sub-prod");
+      return {
+        nodes: [
+          ...tenantVpcs.map((v) => ({
+            id: String(v.id),
+            kind: "vpc",
+            label: String(v.name),
+            primaryAddr: String(v.cidrBlock),
+            secondaryAddr: "",
+            status: "synced",
+            metadata: {},
+          })),
+          ...tenantSubnets.map((s) => ({
+            id: String(s.id),
+            kind: "subnet",
+            label: String(s.name),
+            primaryAddr: String(s.cidrBlock),
+            secondaryAddr: `vlan-${s.vlanId}`,
+            status: "synced",
+            metadata: {},
+            relations: { vpcId: String(s.vpcId), subnetId: String(s.id) },
+          })),
+          ...tenantWorkloads.map((w) => {
+            const spec = w.spec as { nics?: Array<{ subnetId?: string; ipAddress?: string }> };
+            const nic = spec.nics?.[0];
+            return {
+              id: String(w.id),
+              kind: "vm",
+              label: String(w.name),
+              primaryAddr: nic?.ipAddress ?? "",
+              secondaryAddr: String(w.nodeName),
+              status: "running",
+              metadata: {},
+              relations: { vpcId: defaultVpcId, subnetId: nic?.subnetId ?? defaultSubId },
+            };
+          }),
+        ],
+        edges: tenantWorkloads.map((w) => {
+          const spec = w.spec as { nics?: Array<{ subnetId?: string; vlanId?: number }> };
           const nic = spec.nics?.[0];
           return {
-            id: String(w.id),
-            kind: "vm",
-            label: String(w.name),
-            primaryAddr: nic?.ipAddress ?? "",
-            secondaryAddr: String(w.nodeName),
-            status: "running",
-            metadata: {},
-            relations: { vpcId: "vpc-prod", subnetId: nic?.subnetId ?? "" },
+            id: `edge-${w.id}`,
+            sourceId: nic?.subnetId ?? defaultSubId,
+            targetId: String(w.id),
+            label: `eth0 -> ${nic?.subnetId ?? defaultSubId}`,
+            nicName: "eth0",
+            vlanId: nic?.vlanId ?? 20,
           };
         }),
-      ],
-      edges: state.workloads.map((w) => {
-        const spec = w.spec as { nics?: Array<{ subnetId?: string; vlanId?: number }> };
-        const nic = spec.nics?.[0];
-        return {
-          id: `edge-${w.id}`,
-          sourceId: nic?.subnetId ?? "sub-prod",
-          targetId: String(w.id),
-          label: `eth0 -> ${nic?.subnetId ?? "sub-prod"}`,
-          nicName: "eth0",
-          vlanId: nic?.vlanId ?? 20,
-        };
-      }),
-    });
+      };
+    };
 
     if (url.endsWith("WorkloadService/ListWorkloads")) {
-      const reqTenant = String(body.tenantId || "prod-core");
+      const delayMs = state.delayRefreshMsByTenant[reqTenant] ?? 0;
+      if (delayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
       await ok({
         workloads: state.workloads.filter((w) => String(w.tenantId || "prod-core") === reqTenant),
       });
@@ -421,7 +459,10 @@ async function mountPhase5Mocks(browser: Browser, state: Phase5MockState) {
       return;
     }
     if (url.endsWith("ActivityService/ListActivities")) {
-      const reqTenant = String(body.tenantId || "prod-core");
+      const delayMs = state.delayRefreshMsByTenant[reqTenant] ?? 0;
+      if (delayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
       await ok({
         events: state.activities.filter((a) => String(a.tenantId || "prod-core") === reqTenant),
       });
@@ -445,12 +486,20 @@ async function mountPhase5Mocks(browser: Browser, state: Phase5MockState) {
     }
 
     if (url.endsWith("NetworkService/GetTopology")) {
-      await ok({ topology: currentTopology() });
+      const delayMs = state.delayGetTopologyMsByTenant[reqTenant] ?? 0;
+      if (delayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
+      await ok({ topology: currentTopology(reqTenant) });
       return;
     }
     if (url.endsWith("NetworkService/WatchTopology")) {
+      const delayMs = state.delayGetTopologyMsByTenant[reqTenant] ?? 0;
+      if (delayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
       const payload = Buffer.concat([
-        encodeConnectFrame({ topology: currentTopology() }),
+        encodeConnectFrame({ topology: currentTopology(reqTenant) }),
         encodeConnectEndFrame(),
       ]);
       await route.fulfill({
@@ -497,10 +546,16 @@ async function mountPhase5Mocks(browser: Browser, state: Phase5MockState) {
       return;
     }
     if (url.endsWith("PatchBayService/RewireWorkloadNic")) {
+      const delayMs = state.delayRewireMsByTenant[reqTenant] ?? 0;
+      if (delayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
       state.lastRewirePayload = body;
+      state.rewireCalls.push(body);
       const wlId = String(body.workloadId ?? "wl-api-01");
       const nicName = String(body.nicName ?? "eth0");
       const targetSub = String(body.targetSubnetId ?? "sub-prod");
+      const allocatedIp = reqTenant === "staging-edge" ? "10.30.1.88" : "10.20.1.88";
       const wl = state.workloads.find((w) => w.id === wlId);
       const stagedOnly = Boolean(body.dryRunOnly) || Number(body.mode) === 2;
       if (stagedOnly) {
@@ -530,16 +585,16 @@ async function mountPhase5Mocks(browser: Browser, state: Phase5MockState) {
         }
         await ok({
           workload: wl,
-          allocatedIp: "10.20.1.88",
+          allocatedIp,
           stagedOperation: {
             operationId: `op-rewire-${nicName}`,
             action: 2,
             kind: 1,
-            tenantId: "prod-core",
+            tenantId: reqTenant,
             targetName: String(wl?.name ?? "vm-api-01"),
             partialNicRewire: true,
             patchUpdate: true,
-            spec: { nics: [{ nic_name: nicName, subnet_id: targetSub, ip_address: "10.20.1.88" }] },
+            spec: { nics: [{ nic_name: nicName, subnet_id: targetSub, ip_address: allocatedIp }] },
           },
           validation: {
             valid: true,
@@ -567,7 +622,7 @@ async function mountPhase5Mocks(browser: Browser, state: Phase5MockState) {
           spec.nics[idx] = {
             ...spec.nics[idx],
             subnetId: targetSub,
-            ipAddress: "10.20.1.88",
+            ipAddress: allocatedIp,
           };
         }
       }
@@ -575,7 +630,7 @@ async function mountPhase5Mocks(browser: Browser, state: Phase5MockState) {
       state.headRev = "rev-003";
       await ok({
         workload: wl,
-        allocatedIp: "10.20.1.88",
+        allocatedIp,
         receipt: { revision: { id: "rev-003", committedAt: "2026-12-05T09:10:00Z" } },
       });
       return;
@@ -609,6 +664,15 @@ async function mountPhase5Mocks(browser: Browser, state: Phase5MockState) {
       return;
     }
     if (url.endsWith("TimeMachineService/SimulateCherryPickRestore")) {
+      if (state.simulateCherryPickUnimplemented) {
+        await route.fulfill({
+          status: 404,
+          headers: CORS_HEADERS,
+          contentType: "application/json",
+          body: JSON.stringify({ code: "unimplemented", message: "TimeMachineService disabled" }),
+        });
+        return;
+      }
       await ok({
         impact: {
           sourceRevisionId: String(body.sourceRevisionId ?? "rev-001"),
@@ -627,6 +691,10 @@ async function mountPhase5Mocks(browser: Browser, state: Phase5MockState) {
       return;
     }
     if (url.endsWith("TimeMachineService/ExecuteCherryPickRestore")) {
+      const delayMs = state.delayExecuteRestoreMsByTenant[reqTenant] ?? 0;
+      if (delayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
       state.restored = true;
       state.headRev = "rev-004";
       const target = state.workloads.find((w) => w.name === "vm-db-primary-01");
@@ -753,6 +821,17 @@ async function mountPhase5Mocks(browser: Browser, state: Phase5MockState) {
         const delayMs = state.delayNextCommitMs;
         state.delayNextCommitMs = 0;
         await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
+      if (state.failNextCommitMessage) {
+        const msg = state.failNextCommitMessage;
+        state.failNextCommitMessage = "";
+        await route.fulfill({
+          status: 400,
+          headers: CORS_HEADERS,
+          contentType: "application/json",
+          body: JSON.stringify({ code: "aborted", message: msg }),
+        });
+        return;
       }
       state.lastCommitPayload = body;
       const ops = (body.operations as Array<Record<string, unknown>>) ?? [];
@@ -1234,5 +1313,141 @@ describe("Ark Phase 5 UX Console", () => {
     await expect(ops2).toHaveLength(1);
     const nics2 = ((ops2[0]?.spec as Record<string, unknown>)?.nics as Array<Record<string, unknown>>) ?? [];
     await expect(nics2[0]?.subnet_id).toBe("sub-edge");
+  });
+
+  test("clears Patch-Bay state immediately on tenant switch and ignores delayed cross-tenant responses", async ({ screen }) => {
+    await screen.getByRole("button", { name: /Networks/ }).tap();
+    await screen.getByTestId("networks-tab-patchbay").tap();
+    await screen.getByTestId("topo-node-wl-api-01").waitFor();
+
+    await screen.getByTestId("run-trace-btn").tap();
+    await screen.getByTestId("trace-result-card").waitFor();
+
+    state.delayRewireMsByTenant["prod-core"] = 1600;
+    state.delayGetTopologyMsByTenant["staging-edge"] = 1200;
+
+    await screen.getByTestId("patchbay-rewire-workload").selectOption({ value: "wl-api-01" });
+    await screen.getByTestId("patchbay-rewire-subnet").selectOption({ value: "sub-prod" });
+    await screen.getByTestId("patchbay-rewire-btn").tap();
+
+    await screen.getByLabel("Active Tenant").selectOption({ value: "staging-edge" });
+
+    await expect(screen.getByTestId("patchbay-rewire-btn")).toBeDisabled();
+    await expect(screen.getByTestId("topo-node-wl-api-01")).toHaveCount(0);
+    await expect(screen.getByTestId("trace-result-card")).toHaveCount(0);
+
+    await screen.getByTestId("topo-node-wl-staging-01").waitFor();
+    await new Promise((resolve) => setTimeout(resolve, 500));
+
+    await expect(screen.getByTestId("topo-node-wl-api-01")).toHaveCount(0);
+    await expect(screen.getByTestId("topo-node-wl-staging-01")).toBeVisible();
+    await expect(screen.getByTestId("patchbay-rewire-feedback")).toHaveCount(0);
+
+    await screen.getByTestId("patchbay-rewire-workload").selectOption({ value: "wl-staging-01" });
+    await screen.getByTestId("patchbay-rewire-subnet").selectOption({ value: "sub-staging" });
+    await expect(screen.getByTestId("patchbay-rewire-btn")).toBeEnabled();
+    await screen.getByTestId("patchbay-rewire-btn").tap();
+    await screen.getByTestId("patchbay-rewire-feedback").waitFor();
+
+    await expect(screen.getByTestId("patchbay-rewire-feedback")).toContainText("10.30.1.88");
+    const lastCall = state.rewireCalls[state.rewireCalls.length - 1];
+    await expect(lastCall?.tenantId).toBe("staging-edge");
+    await expect(lastCall?.workloadId).toBe("wl-staging-01");
+    await expect(lastCall?.targetSubnetId).toBe("sub-staging");
+  });
+
+  test("disables Time-Machine restore with explicit notice when backend returns Unimplemented", async ({ screen }) => {
+    state.simulateCherryPickUnimplemented = true;
+    await screen.getByRole("button", "Audit History").tap();
+    await screen.getByTestId("audit-tab-timemachine").tap();
+    const slider = screen.getByTestId("timemachine-slider");
+    await slider.fill("0");
+    await screen.getByTestId("cherrypick-sim-vm-db-primary-01").waitFor();
+
+    await screen.getByTestId("cherrypick-sim-vm-db-primary-01").tap();
+    await screen.getByTestId("timemachine-unavailable-banner").waitFor();
+
+    await expect(screen.getByTestId("cherrypick-sim-vm-db-primary-01")).toBeDisabled();
+    await expect(screen.getByTestId("cherrypick-exec-btn")).toHaveCount(0);
+  });
+
+  test("ignores delayed Time-Machine restore receipt after closing modal and switching tenant", async ({ screen }) => {
+    await screen.getByRole("button", "Audit History").tap();
+    await screen.getByTestId("audit-tab-timemachine").tap();
+    const slider = screen.getByTestId("timemachine-slider");
+    await slider.fill("0");
+    await screen.getByTestId("cherrypick-sim-vm-db-primary-01").waitFor();
+
+    await screen.getByTestId("cherrypick-sim-vm-db-primary-01").tap();
+    await screen.getByTestId("cherrypick-impact-panel").waitFor();
+
+    state.delayExecuteRestoreMsByTenant["prod-core"] = 450;
+    state.delayRefreshMsByTenant["staging-edge"] = 1400;
+
+    await screen.getByTestId("cherrypick-exec-btn").tap();
+    await screen.getByLabel("Close Audit History").tap();
+    await screen.getByLabel("Active Tenant").selectOption({ value: "staging-edge" });
+
+    await new Promise((resolve) => setTimeout(resolve, 750));
+    await expect(screen.getByTestId("sync-status-pill")).not.toContainText("rev-004");
+
+    await new Promise((resolve) => setTimeout(resolve, 900));
+    await expect(screen.getByTestId("sync-status-pill")).not.toContainText("rev-004");
+    await expect(screen.getByTestId("sync-status-pill")).toContainText("rev-st");
+
+    await screen.getByRole("button", "Audit History").tap();
+    await expect(screen.getByRole("dialog")).not.toContainText("rev-004");
+  });
+
+  test("ignores delayed Draft Cart commit receipt and error after closing drawer and switching tenant", async ({ screen }) => {
+    await screen.getByTestId("tx-mode-toggle").tap();
+    await screen.getByRole("button", "New Workload").tap();
+    await screen.getByLabel("Workload Name").fill("vm-delayed-prod");
+    await screen.getByRole("button", "Stage to Draft Cart").tap();
+
+    await screen.getByTestId("draft-op-vm-delayed-prod").waitFor();
+    await screen.getByTestId("draft-validate-btn").tap();
+    await screen.getByTestId("draft-validation-status").waitFor();
+
+    state.delayNextCommitMs = 450;
+    state.delayRefreshMsByTenant["staging-edge"] = 1400;
+
+    await screen.getByTestId("draft-commit-btn").tap();
+    await screen.getByRole("button", "Close Draft Cart").tap();
+    await screen.getByLabel("Active Tenant").selectOption({ value: "staging-edge" });
+
+    await new Promise((resolve) => setTimeout(resolve, 750));
+    await expect(screen.getByTestId("sync-status-pill")).not.toContainText("rev-005");
+
+    await new Promise((resolve) => setTimeout(resolve, 900));
+    await expect(screen.getByTestId("sync-status-pill")).not.toContainText("rev-005");
+    await expect(screen.getByTestId("sync-status-pill")).toContainText("rev-st");
+
+    await screen.getByRole("button", "Audit History").tap();
+    await expect(screen.getByRole("dialog")).not.toContainText("rev-005");
+    await screen.getByLabel("Close Audit History").tap();
+
+    await screen.getByLabel("Active Tenant").selectOption({ value: "prod-core" });
+    await screen.getByRole("button", "New Workload").tap();
+    await screen.getByLabel("Workload Name").fill("vm-fail-prod");
+    await screen.getByRole("button", "Stage to Draft Cart").tap();
+    await screen.getByTestId("draft-validate-btn").tap();
+    await screen.getByTestId("draft-validation-status").waitFor();
+
+    state.delayRefreshMsByTenant["staging-edge"] = 0;
+    state.delayNextCommitMs = 450;
+    state.failNextCommitMessage = "Simulated delayed prod-core commit error";
+
+    await screen.getByTestId("draft-commit-btn").tap();
+    await screen.getByRole("button", "Close Draft Cart").tap();
+    await screen.getByLabel("Active Tenant").selectOption({ value: "staging-edge" });
+
+    await screen.getByRole("button", "New Workload").tap();
+    await screen.getByLabel("Workload Name").fill("vm-clean-stage");
+    await screen.getByRole("button", "Stage to Draft Cart").tap();
+    await screen.getByTestId("draft-op-vm-clean-stage").waitFor();
+    await new Promise((resolve) => setTimeout(resolve, 650));
+
+    await expect(screen.getByTestId("draft-cart-drawer")).not.toContainText("Simulated delayed prod-core commit error");
   });
 });
