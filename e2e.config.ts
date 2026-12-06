@@ -2,7 +2,7 @@ import type { E2EConfig } from "e2e";
 import { web } from "@e2e-dev/web";
 
 export default {
-  tests: "./tests/e2e/phase5-draft-cart.e2e.ts",
+  tests: "./tests/e2e/phase5.e2e.ts",
   targets: [
     {
       engine: web(),
