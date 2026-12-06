@@ -1,4 +1,4 @@
-import { useId, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { ArrowRightLeft, Plus, Search, Terminal, Trash2 } from "lucide-react";
 import { ConsoleKind, type Workload, WorkloadKind } from "@ark/proto/ark/v1/workload_pb";
 import { workloadClient } from "../api/client";
@@ -25,7 +25,22 @@ export function WorkloadsView() {
   const [kindFilter, setKindFilter] = useState<"all" | "vm" | "pod">("all");
   const [searchQuery, setSearchQuery] = useState("");
   const [actionError, setActionError] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+  const actionSeqRef = useRef(0);
   const tableHeadingId = useId();
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      actionSeqRef.current += 1;
+    };
+  }, []);
+
+  useEffect(() => {
+    actionSeqRef.current += 1;
+    setActionError(null);
+  }, [activeTenant]);
 
   const vmCount = workloads.filter((w) => w.kind === WorkloadKind.VM).length;
   const podCount = workloads.filter((w) => w.kind === WorkloadKind.POD).length;
@@ -62,16 +77,23 @@ export function WorkloadsView() {
   };
 
   const handleOpenConsole = async (workload: Workload) => {
+    const reqSeq = ++actionSeqRef.current;
+    const requestTenant = activeTenant;
+    const isCurrent = () =>
+      mountedRef.current &&
+      useClusterStore.getState().activeTenant === requestTenant &&
+      actionSeqRef.current === reqSeq;
     setActionError(null);
     try {
       const consoleKind =
         workload.kind === WorkloadKind.POD ? ConsoleKind.POD_EXEC : ConsoleKind.SERIAL;
       const res = await workloadClient.openConsoleTicket({
-        tenantId: activeTenant,
+        tenantId: requestTenant,
         workloadId: workload.id,
         kind: consoleKind,
         containerName: "",
       });
+      if (!isCurrent()) return;
       setConsoleSession({
         workloadId: workload.id,
         workloadName: workload.name,
@@ -81,6 +103,7 @@ export function WorkloadsView() {
         containerName: "",
       });
     } catch (err) {
+      if (!isCurrent()) return;
       setActionError(err instanceof Error ? err.message : "Failed to open console");
     }
   };
@@ -91,34 +114,50 @@ export function WorkloadsView() {
       setSelectedResource({ kind: "workload", id: workload.id });
       return;
     }
+    const reqSeq = ++actionSeqRef.current;
+    const requestTenant = activeTenant;
+    const isCurrent = () =>
+      mountedRef.current &&
+      useClusterStore.getState().activeTenant === requestTenant &&
+      actionSeqRef.current === reqSeq;
     setActionError(null);
     try {
       const res = await workloadClient.liveMigrateWorkload({
-        tenantId: activeTenant,
+        tenantId: requestTenant,
         id: workload.id,
         targetNode: target.name,
       });
-      applyMutationReceipt(res.receipt);
+      if (!isCurrent()) return;
+      applyMutationReceipt(res.receipt, undefined, requestTenant);
       await refreshAll();
     } catch (err) {
+      if (!isCurrent()) return;
       setActionError(err instanceof Error ? err.message : "Live migration failed");
     }
   };
 
   const handleDelete = async (workload: Workload) => {
+    const reqSeq = ++actionSeqRef.current;
+    const requestTenant = activeTenant;
+    const isCurrent = () =>
+      mountedRef.current &&
+      useClusterStore.getState().activeTenant === requestTenant &&
+      actionSeqRef.current === reqSeq;
     setActionError(null);
     try {
       const res = await workloadClient.deleteWorkload({
-        tenantId: activeTenant,
+        tenantId: requestTenant,
         id: workload.id,
         deleteVolumes: false,
       });
-      applyMutationReceipt(res.receipt);
+      if (!isCurrent()) return;
+      applyMutationReceipt(res.receipt, undefined, requestTenant);
       if (selectedResource?.kind === "workload" && selectedResource.id === workload.id) {
         setSelectedResource(null);
       }
       await refreshAll();
     } catch (err) {
+      if (!isCurrent()) return;
       setActionError(err instanceof Error ? err.message : "Delete workload failed");
     }
   };
