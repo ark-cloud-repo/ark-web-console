@@ -1690,4 +1690,78 @@ describe("Ark Phase 5 UX Console", () => {
     await expect(screen.getByTestId("draft-op-app-02")).toBeVisible();
     await expect(screen.getByTestId("draft-op-app-01")).toHaveCount(0);
   });
+
+  test("ignores delayed NetworksView subnet immediate commit across same-tenant navigation unmount and remount", async ({ screen }) => {
+    await screen.getByRole("button", /^Networks/).tap();
+    await screen.getByRole("button", "New Subnet").tap();
+    await screen.getByTestId("create-subnet-drawer").waitFor();
+
+    await screen.getByLabel("Subnet Name").fill("sub-nav-fail");
+    state.delayNextCommitMs = 500;
+    state.failNextCommitMessage = "Simulated delayed same-tenant nav subnet error";
+    await screen.getByRole("button", "Create Subnet").tap();
+
+    await screen.getByRole("button", /^Workloads/).tap();
+    await screen.getByRole("button", /^Networks/).tap();
+    await screen.getByTestId("create-subnet-drawer").waitFor();
+    await screen.getByLabel("Subnet Name").fill("sub-nav-mid");
+
+    await new Promise((resolve) => setTimeout(resolve, 650));
+    await expect(screen.getByTestId("create-subnet-drawer")).toBeVisible();
+    await expect(screen.getByTestId("create-subnet-drawer")).not.toContainText(
+      "Simulated delayed same-tenant nav subnet error"
+    );
+    await expect(screen.getByLabel("Subnet Name")).toHaveValue("sub-nav-mid");
+
+    await screen.getByLabel("Subnet Name").fill("sub-nav-old");
+    state.delayNextCommitMs = 500;
+    await screen.getByRole("button", "Create Subnet").tap();
+
+    await screen.getByRole("button", /^Workloads/).tap();
+    await screen.getByRole("button", /^Networks/).tap();
+    await screen.getByTestId("create-subnet-drawer").waitFor();
+    await screen.getByLabel("Subnet Name").fill("sub-nav-new");
+
+    await new Promise((resolve) => setTimeout(resolve, 650));
+    await expect(screen.getByTestId("create-subnet-drawer")).toBeVisible();
+    await expect(screen.getByLabel("Subnet Name")).toHaveValue("sub-nav-new");
+    await expect(screen.getByTestId("sync-status-pill")).not.toContainText("rev-005");
+  });
+
+  test("ignores delayed StorageView volume immediate commit across same-tenant navigation unmount and remount", async ({ screen }) => {
+    await screen.getByRole("button", /^Storage/).tap();
+    await screen.getByRole("button", "New Volume").tap();
+    await screen.getByTestId("create-volume-drawer").waitFor();
+
+    await screen.getByLabel("Volume Name").fill("vol-nav-fail");
+    state.delayNextCommitMs = 500;
+    state.failNextCommitMessage = "Simulated delayed same-tenant nav volume error";
+    await screen.getByRole("button", "Create Volume").tap();
+
+    await screen.getByRole("button", /^Workloads/).tap();
+    await screen.getByRole("button", /^Storage/).tap();
+    await screen.getByTestId("create-volume-drawer").waitFor();
+    await screen.getByLabel("Volume Name").fill("vol-nav-mid");
+
+    await new Promise((resolve) => setTimeout(resolve, 650));
+    await expect(screen.getByTestId("create-volume-drawer")).toBeVisible();
+    await expect(screen.getByTestId("create-volume-drawer")).not.toContainText(
+      "Simulated delayed same-tenant nav volume error"
+    );
+    await expect(screen.getByLabel("Volume Name")).toHaveValue("vol-nav-mid");
+
+    await screen.getByLabel("Volume Name").fill("vol-nav-old");
+    state.delayNextCommitMs = 500;
+    await screen.getByRole("button", "Create Volume").tap();
+
+    await screen.getByRole("button", /^Workloads/).tap();
+    await screen.getByRole("button", /^Storage/).tap();
+    await screen.getByTestId("create-volume-drawer").waitFor();
+    await screen.getByLabel("Volume Name").fill("vol-nav-new");
+
+    await new Promise((resolve) => setTimeout(resolve, 650));
+    await expect(screen.getByTestId("create-volume-drawer")).toBeVisible();
+    await expect(screen.getByLabel("Volume Name")).toHaveValue("vol-nav-new");
+    await expect(screen.getByTestId("sync-status-pill")).not.toContainText("rev-005");
+  });
 });

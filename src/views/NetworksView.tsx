@@ -50,9 +50,20 @@ export function NetworksView() {
   const vpcHeadingId = useId();
   const subnetHeadingId = useId();
   const drawerHeadingId = useId();
+  const mountedRef = useRef(true);
   const validationSeqRef = useRef(0);
   const submitSeqRef = useRef(0);
   const actionSeqRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      validationSeqRef.current += 1;
+      submitSeqRef.current += 1;
+      actionSeqRef.current += 1;
+    };
+  }, []);
 
   useEffect(() => {
     validationSeqRef.current += 1;
@@ -100,6 +111,7 @@ export function NetworksView() {
     const requestTenant = activeTenant;
     const reqSeq = ++validationSeqRef.current;
     const isCurrent = () =>
+      mountedRef.current &&
       useClusterStore.getState().activeTenant === requestTenant &&
       validationSeqRef.current === reqSeq &&
       useClusterStore.getState().createSubnetOpen;
@@ -142,6 +154,7 @@ export function NetworksView() {
     const reqSeq = ++submitSeqRef.current;
     validationSeqRef.current += 1;
     const isCurrent = () =>
+      mountedRef.current &&
       useClusterStore.getState().activeTenant === requestTenant &&
       submitSeqRef.current === reqSeq &&
       useClusterStore.getState().createSubnetOpen;
@@ -179,6 +192,7 @@ export function NetworksView() {
     const requestTenant = activeTenant;
     const reqSeq = ++actionSeqRef.current;
     const isCurrent = () =>
+      mountedRef.current &&
       useClusterStore.getState().activeTenant === requestTenant &&
       actionSeqRef.current === reqSeq;
     try {

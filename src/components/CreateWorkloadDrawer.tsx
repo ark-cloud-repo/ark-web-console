@@ -52,8 +52,18 @@ export function CreateWorkloadDrawer() {
   const ipRef = useRef<HTMLInputElement>(null);
   const vcpuRef = useRef<HTMLInputElement>(null);
   const ramRef = useRef<HTMLInputElement>(null);
+  const mountedRef = useRef(true);
   const validationSeqRef = useRef(0);
   const submitSeqRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      validationSeqRef.current += 1;
+      submitSeqRef.current += 1;
+    };
+  }, []);
 
   useEffect(() => {
     if (!open) return;
@@ -113,6 +123,7 @@ export function CreateWorkloadDrawer() {
     const requestTenant = activeTenant;
     const reqSeq = ++validationSeqRef.current;
     const isCurrent = () =>
+      mountedRef.current &&
       useClusterStore.getState().activeTenant === requestTenant &&
       validationSeqRef.current === reqSeq &&
       useClusterStore.getState().createWorkloadOpen;
@@ -173,6 +184,7 @@ export function CreateWorkloadDrawer() {
     const reqSeq = ++submitSeqRef.current;
     validationSeqRef.current += 1;
     const isCurrent = () =>
+      mountedRef.current &&
       useClusterStore.getState().activeTenant === requestTenant &&
       submitSeqRef.current === reqSeq &&
       useClusterStore.getState().createWorkloadOpen;
