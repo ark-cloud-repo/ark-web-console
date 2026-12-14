@@ -1,6 +1,10 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { X } from "lucide-react";
-import { OperationAction, ResourceKind } from "@ark/proto/ark/v1/transaction_pb";
+import {
+  OperationAction,
+  ResourceKind,
+  TransactionMode,
+} from "@ark/proto/ark/v1/transaction_pb";
 import { useClusterStore } from "../store/clusterStore";
 import {
   buildTransactionOperation,
@@ -17,9 +21,11 @@ export function CreateWorkloadDrawer() {
   const refreshAll = useClusterStore((s) => s.refreshAll);
   const applyMutationReceipt = useClusterStore((s) => s.applyMutationReceipt);
 
-  const validateOperations = useTransactionStore((s) => s.validateOperations);
+  const mode = useTransactionStore((s) => s.mode);
+  const addToDraft = useTransactionStore((s) => s.addToDraft);
+  const setCartOpen = useTransactionStore((s) => s.setCartOpen);
+  const validateSingleOperation = useTransactionStore((s) => s.validateSingleOperation);
   const commitTransaction = useTransactionStore((s) => s.commitTransaction);
-  const clearValidation = useTransactionStore((s) => s.clearValidation);
   const validating = useTransactionStore((s) => s.validating);
   const committing = useTransactionStore((s) => s.committing);
 
@@ -46,30 +52,52 @@ export function CreateWorkloadDrawer() {
   const ipRef = useRef<HTMLInputElement>(null);
   const vcpuRef = useRef<HTMLInputElement>(null);
   const ramRef = useRef<HTMLInputElement>(null);
+  const mountedRef = useRef(true);
+  const validationSeqRef = useRef(0);
+  const submitSeqRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      validationSeqRef.current += 1;
+      submitSeqRef.current += 1;
+    };
+  }, []);
 
   useEffect(() => {
     if (!open) return;
-    if (!subnetId && subnets.length > 0) {
+    if (
+      (!subnetId || !subnets.some((s) => s.id === subnetId)) &&
+      subnets.length > 0
+    ) {
       setSubnetId(subnets[0].id);
     }
     if (!targetNode && nodes.length > 0) {
       setTargetNode(nodes[0].name);
     }
-    clearValidation();
+  }, [open, subnets, nodes, subnetId, targetNode]);
+
+  useEffect(() => {
+    validationSeqRef.current += 1;
+    submitSeqRef.current += 1;
     setValidationStatus({ state: "idle", message: "" });
     setSubmitError(null);
-  }, [open, subnets, nodes, subnetId, targetNode, clearValidation]);
+    setServerFieldError(ipRef.current, false);
+    setServerFieldError(nameRef.current, false);
+  }, [open, activeTenant]);
 
   if (!open) return null;
 
-  const buildOp = () => {
+  const buildOp = (tenantOverride?: string) => {
+    const targetTenant = tenantOverride ?? activeTenant;
     const selectedSubnet = subnets.find((s) => s.id === subnetId);
     const vcpuNum = Number.parseInt(vcpu, 10) || 1;
     const memoryMib = (Number.parseInt(ramGib, 10) || 1) * 1024;
     return buildTransactionOperation({
       action: OperationAction.CREATE,
       kind,
-      tenantId: activeTenant,
+      tenantId: targetTenant,
       targetName: name.trim() || "draft-workload",
       spec: {
         name: name.trim(),
@@ -92,8 +120,16 @@ export function CreateWorkloadDrawer() {
 
   const runBlurValidation = async () => {
     if (!name.trim() && !staticIp.trim()) return;
+    const requestTenant = activeTenant;
+    const reqSeq = ++validationSeqRef.current;
+    const isCurrent = () =>
+      mountedRef.current &&
+      useClusterStore.getState().activeTenant === requestTenant &&
+      validationSeqRef.current === reqSeq &&
+      useClusterStore.getState().createWorkloadOpen;
     try {
-      const res = await validateOperations([buildOp()]);
+      const res = await validateSingleOperation([buildOp(requestTenant)]);
+      if (!isCurrent()) return;
       const failedResult = res.results.find((r) => !r.passed);
       const timingText = res.timing
         ? `Pre-flight ${res.timing.preflightUs} µs · Dry-Run ${res.timing.dryRunMs} ms`
@@ -123,6 +159,7 @@ export function CreateWorkloadDrawer() {
         });
       }
     } catch (err) {
+      if (!isCurrent()) return;
       setValidationStatus({
         state: "failed",
         message: err instanceof Error ? err.message : "Dry-run validation failed",
@@ -143,9 +180,27 @@ export function CreateWorkloadDrawer() {
       return;
     }
 
+    const requestTenant = activeTenant;
+    const reqSeq = ++submitSeqRef.current;
+    validationSeqRef.current += 1;
+    const isCurrent = () =>
+      mountedRef.current &&
+      useClusterStore.getState().activeTenant === requestTenant &&
+      submitSeqRef.current === reqSeq &&
+      useClusterStore.getState().createWorkloadOpen;
+
     try {
-      const op = buildOp();
-      const validation = await validateOperations([op]);
+      const op = buildOp(requestTenant);
+      if (mode === TransactionMode.STAGED) {
+        addToDraft(op, requestTenant);
+        setName("");
+        setStaticIp("");
+        setOpen(false);
+        setCartOpen(true);
+        return;
+      }
+      const validation = await validateSingleOperation([op]);
+      if (!isCurrent()) return;
       const failedResult = validation.results.find((r) => !r.passed);
       if (!validation.valid || failedResult) {
         const msg = failedResult?.errorMessage || "Pre-commit dry-run failed";
@@ -161,19 +216,25 @@ export function CreateWorkloadDrawer() {
         return;
       }
 
-      const committed = await commitTransaction([op], `Create workload ${name.trim()}`);
-      applyMutationReceipt(committed.receipt, committed.activity);
+      const committed = await commitTransaction([op], `Create workload ${name.trim()}`, {
+        tenantId: requestTenant,
+      });
+      if (!isCurrent()) return;
+      applyMutationReceipt(committed.receipt, committed.activity, requestTenant);
       await refreshAll();
+      if (!isCurrent()) return;
       setName("");
       setStaticIp("");
       setOpen(false);
     } catch (err) {
+      if (!isCurrent()) return;
       setSubmitError(err instanceof Error ? err.message : "Commit failed");
     }
   };
 
   return (
     <div
+      data-testid="create-workload-drawer"
       role="region"
       aria-labelledby={headingId}
       className="fixed inset-y-[36px] right-0 z-30 flex w-[420px] flex-col border-l border-[#27272a] bg-[#18181b]"
@@ -184,7 +245,8 @@ export function CreateWorkloadDrawer() {
             New Workload
           </h2>
           <p className="mono-telemetry text-[11px] text-[#71717a]">
-            tenant: {activeTenant} · mode: IMMEDIATE
+            tenant: {activeTenant} · mode:{" "}
+            {mode === TransactionMode.STAGED ? "STAGED" : "IMMEDIATE"}
           </p>
         </div>
         <button
@@ -249,7 +311,7 @@ export function CreateWorkloadDrawer() {
               aria-label="Workload Name"
               aria-invalid="false"
               data-error="wl-name-error"
-              pattern="^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+              pattern="^[a-z0-9]([a-z0-9-]*[a-z0-9])?$"
               placeholder="vm-api-03"
               value={name}
               onChange={(e) => {
@@ -476,7 +538,11 @@ export function CreateWorkloadDrawer() {
           </div>
 
           {submitError ? (
-            <div className="rounded-[4px] border border-[#f43f5e]/50 bg-[#f43f5e]/10 px-3 py-2 text-[12px] text-[#f43f5e]">
+            <div
+              data-testid="create-workload-submit-error"
+              role="alert"
+              className="rounded-[4px] border border-[#f43f5e]/50 bg-[#f43f5e]/10 px-3 py-2 text-[12px] text-[#f43f5e]"
+            >
               {submitError}
             </div>
           ) : null}
@@ -495,7 +561,11 @@ export function CreateWorkloadDrawer() {
             disabled={committing}
             className="h-8 rounded-[4px] bg-[#8b5cf6] px-3.5 text-[12px] font-medium text-[#fafafa] hover:bg-[#a78bfa] disabled:opacity-50"
           >
-            {committing ? "Committing..." : "Commit & Deploy"}
+            {mode === TransactionMode.STAGED
+              ? "Stage to Draft Cart"
+              : committing
+                ? "Committing..."
+                : "Commit & Deploy"}
           </button>
         </div>
       </form>

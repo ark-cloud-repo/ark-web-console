@@ -3,12 +3,15 @@ import {
   Cpu,
   HardDrive,
   History,
+  Layers,
   Network,
   Search,
   Server,
 } from "lucide-react";
+import { TransactionMode } from "@ark/proto/ark/v1/transaction_pb";
 import { PluginSlot } from "../harness/PluginSlot";
 import { type CoreNav, useClusterStore } from "../store/clusterStore";
+import { useTransactionStore } from "../store/transactionStore";
 import { shortRev } from "../utils/format";
 
 interface AppShellProps {
@@ -30,6 +33,15 @@ export function AppShell({ children, inspector }: AppShellProps) {
   const subnets = useClusterStore((s) => s.subnets);
   const volumes = useClusterStore((s) => s.volumes);
   const nodes = useClusterStore((s) => s.nodes);
+  const txMode = useTransactionStore((s) => s.mode);
+  const setTxMode = useTransactionStore((s) => s.setMode);
+  const setTxActiveTenant = useTransactionStore((s) => s.setActiveTenant);
+  const draftQueue = useTransactionStore((s) => s.draftQueue);
+  const setCartOpen = useTransactionStore((s) => s.setCartOpen);
+
+  useEffect(() => {
+    setTxActiveTenant(activeTenant);
+  }, [activeTenant, setTxActiveTenant]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -104,7 +116,11 @@ export function AppShell({ children, inspector }: AppShellProps) {
           <select
             id="tenant-switcher"
             value={activeTenant}
-            onChange={(e) => setActiveTenant(e.target.value)}
+            onChange={(e) => {
+              const nextTenant = e.target.value;
+              setActiveTenant(nextTenant);
+              setTxActiveTenant(nextTenant);
+            }}
             className="mono-telemetry h-6 rounded-[4px] border border-[#27272a] bg-[#09090b] px-2 text-[11px] text-[#fafafa] hover:border-[#3f3f46]"
           >
             {tenants.map((t) => (
@@ -123,7 +139,7 @@ export function AppShell({ children, inspector }: AppShellProps) {
         >
           <span className="flex items-center gap-2 truncate">
             <Search className="h-3 w-3 shrink-0 text-[#71717a]" />
-            <span className="truncate">Jump to VM, Pod, Subnet, IP, Node...</span>
+            <span className="truncate">Jump or Ask Jev AI...</span>
           </span>
           <kbd className="mono-telemetry rounded-[4px] border border-[#27272a] bg-[#18181b] px-1.5 py-0.5 text-[10px] text-[#a1a1aa]">
             ⌘K
@@ -131,6 +147,35 @@ export function AppShell({ children, inspector }: AppShellProps) {
         </button>
 
         <div className="flex items-center gap-2">
+          <button
+            type="button"
+            data-testid="tx-mode-toggle"
+            onClick={() =>
+              setTxMode(
+                txMode === TransactionMode.STAGED
+                  ? TransactionMode.IMMEDIATE
+                  : TransactionMode.STAGED
+              )
+            }
+            className={`mono-telemetry inline-flex h-6 items-center gap-1 rounded-[4px] border px-2 text-[10px] font-medium ${
+              txMode === TransactionMode.STAGED
+                ? "border-[#8b5cf6] bg-[#8b5cf6]/20 text-[#a78bfa]"
+                : "border-[#27272a] bg-[#09090b] text-[#a1a1aa] hover:border-[#3f3f46]"
+            }`}
+          >
+            {txMode === TransactionMode.STAGED ? "STAGED" : "IMMEDIATE"}
+          </button>
+
+          <button
+            type="button"
+            data-testid="draft-cart-trigger"
+            onClick={() => setCartOpen(true)}
+            className="mono-telemetry inline-flex h-6 items-center gap-1.5 rounded-[4px] border border-[#27272a] bg-[#09090b] px-2 text-[11px] text-[#fafafa] hover:border-[#8b5cf6]"
+          >
+            <Layers className="h-3 w-3 text-[#a78bfa]" />
+            <span>Draft Cart ({draftQueue.length})</span>
+          </button>
+
           <span
             data-testid="sync-status-pill"
             className="mono-telemetry inline-flex h-6 items-center gap-1.5 rounded-[4px] border border-[#27272a] bg-[#09090b] px-2 text-[11px]"

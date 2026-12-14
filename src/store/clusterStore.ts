@@ -78,7 +78,7 @@ export interface ClusterState {
   setCreateVolumeOpen: (open: boolean) => void;
   setAuthRequired: (required: boolean) => void;
   addSnapshot: (snapshot: VolumeSnapshot) => void;
-  applyMutationReceipt: (receipt?: MutationReceipt, activity?: ActivityEvent) => void;
+  applyMutationReceipt: (receipt?: MutationReceipt, activity?: ActivityEvent, expectedTenant?: string) => void;
   refreshAll: () => Promise<void>;
   startStreams: () => () => void;
 }
@@ -114,9 +114,11 @@ function deriveSyncState(
 function deriveLatestRevision(activities: ActivityEvent[], workloads: Workload[]): string {
   const fromActivity = activities.find((a) => a.revisionId)?.revisionId;
   if (fromActivity) return fromActivity;
-  const fromWorkload = workloads.find((w) => w.revision?.id)?.revision?.id;
+const fromWorkload = workloads.find((w) => w.revision?.id)?.revision?.id;
   return fromWorkload ?? "000000";
 }
+
+let refreshSeq = 0;
 
 export const useClusterStore = createStore<ClusterState>((set, get) => ({
   tenants: ["prod-core", "staging-edge", "default"],
@@ -147,7 +149,20 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
   authRequired: false,
 
   setActiveTenant: (tenant) => {
-    set({ activeTenant: tenant, selectedResource: null, consoleSession: null });
+    refreshSeq += 1;
+    set({
+      activeTenant: tenant,
+      workloads: [],
+      vpcs: [],
+      subnets: [],
+      volumes: [],
+      activities: [],
+      latestRevision: "000000",
+      selectedResource: null,
+      consoleSession: null,
+      loading: true,
+      lastError: null,
+    });
     void get().refreshAll();
   },
 
@@ -167,8 +182,14 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
       snapshots: [snapshot, ...state.snapshots],
     })),
 
-  applyMutationReceipt: (receipt, activity) =>
+  applyMutationReceipt: (receipt, activity, expectedTenant) =>
     set((state) => {
+      if (
+        (expectedTenant && state.activeTenant !== expectedTenant) ||
+        (activity?.tenantId && activity.tenantId !== state.activeTenant)
+      ) {
+        return state;
+      }
       const nextActivities = activity
         ? [activity, ...state.activities.filter((a) => a.id !== activity.id)]
         : state.activities;
@@ -181,6 +202,7 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
     }),
 
   refreshAll: async () => {
+    const reqSeq = ++refreshSeq;
     const tenantId = get().activeTenant;
     set({ loading: true });
 
@@ -249,6 +271,10 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
           : "Control plane unreachable"
         : null;
 
+    if (reqSeq !== refreshSeq || get().activeTenant !== tenantId) {
+      return;
+    }
+
     set({
       workloads,
       vpcs,
@@ -281,8 +307,9 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
             { tenantId },
             { signal: controller.signal }
           )) {
-            if (controller.signal.aborted) break;
+            if (controller.signal.aborted || get().activeTenant !== tenantId) break;
             set((state) => {
+              if (state.activeTenant !== tenantId) return state;
               let next = state.workloads;
               if (msg.eventType === WatchEventType.SNAPSHOT && msg.workload) {
                 const exists = state.workloads.some((w) => w.id === msg.workload?.id);
@@ -326,9 +353,10 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
             { tenantId },
             { signal: controller.signal }
           )) {
-            if (controller.signal.aborted || !msg.event) break;
+            if (controller.signal.aborted || get().activeTenant !== tenantId || !msg.event) break;
             const event = msg.event;
             set((state) => {
+              if (state.activeTenant !== tenantId) return state;
               const exists = state.activities.some((a) => a.id === event.id);
               const nextActivities = exists
                 ? state.activities.map((a) => (a.id === event.id ? event : a))

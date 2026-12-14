@@ -3,6 +3,7 @@ import { ActionType, WorkloadStatus } from "@ark/proto/ark/v1/common_pb";
 import { ActivityStatus } from "@ark/proto/ark/v1/activity_pb";
 import { NodeRole, UpgradePhase } from "@ark/proto/ark/v1/node_pb";
 import { VolumeAccessMode, VolumeStatus } from "@ark/proto/ark/v1/storage_pb";
+import { OperationAction, ResourceKind } from "@ark/proto/ark/v1/transaction_pb";
 import { WorkloadKind } from "@ark/proto/ark/v1/workload_pb";
 
 export function shortRev(id: string): string {
@@ -192,10 +193,18 @@ export function actionBadgeColors(actionType: ActionType): {
     case ActionType.ATTACH_FLOATING_IP:
     case ActionType.UPDATE_SECURITY_GROUP:
     case ActionType.UPGRADE_NODE:
+    case ActionType.REWIRE_NIC:
+    case ActionType.CHERRY_PICK_RESTORE:
       return {
         color: "#a78bfa",
         bg: "rgba(139, 92, 246, 0.12)",
         border: "rgba(139, 92, 246, 0.35)",
+      };
+    case ActionType.STAGED_BATCH_COMMIT:
+      return {
+        color: "#38bdf8",
+        bg: "rgba(56, 189, 248, 0.12)",
+        border: "rgba(56, 189, 248, 0.30)",
       };
     case ActionType.DELETE_VM:
     case ActionType.REMOVE_NIC:
@@ -283,5 +292,37 @@ export function upgradePhaseLabel(phase: UpgradePhase): string {
       return "Completed";
     default:
       return "Initializing";
+  }
+}
+
+export function resourceKindLabel(kind: ResourceKind): string {
+  switch (kind) {
+    case ResourceKind.VIRTUAL_MACHINE:
+      return "VM";
+    case ResourceKind.POD:
+      return "POD";
+    case ResourceKind.VPC:
+      return "VPC";
+    case ResourceKind.SUBNET:
+      return "SUBNET";
+    case ResourceKind.FLOATING_IP:
+      return "FIP";
+    case ResourceKind.VOLUME:
+      return "VOLUME";
+    default:
+      return "RESOURCE";
+  }
+}
+
+export function operationActionLabel(action: OperationAction): string {
+  switch (action) {
+    case OperationAction.CREATE:
+      return "CREATE";
+    case OperationAction.UPDATE:
+      return "UPDATE";
+    case OperationAction.DELETE:
+      return "DELETE";
+    default:
+      return "OP";
   }
 }

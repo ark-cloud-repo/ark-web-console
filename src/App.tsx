@@ -1,5 +1,6 @@
 import { useEffect } from "react";
 import { AuditHistoryModal } from "./components/AuditHistoryModal";
+import { DraftCartDrawer } from "./components/DraftCartDrawer";
 import { LoginModal } from "./components/LoginModal";
 import { OnDemandConsole } from "./components/OnDemandConsole";
 import { QuickJumperModal } from "./components/QuickJumperModal";
@@ -45,6 +46,7 @@ export function App() {
         {renderMainView()}
       </AppShell>
       <AuditHistoryModal />
+      <DraftCartDrawer />
       <SingleNodeUpgradeModal />
       <QuickJumperModal />
       <OnDemandConsole />

@@ -28,6 +28,7 @@ export default defineConfig({
             "@connectrpc/connect-web",
           ],
           "ui-vendor": ["lucide-react", "zustand"],
+          "flow-vendor": ["@xyflow/react"],
         },
       },
     },
