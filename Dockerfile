@@ -1,15 +1,17 @@
-FROM node:22-alpine AS builder
+FROM oven/bun:1.4.5-slim AS builder
 WORKDIR /src
 COPY ark-proto/package.json ark-proto/package-lock.json ./ark-proto/
-RUN cd /src/ark-proto && npm ci
+RUN cd /src/ark-proto && bun install
 COPY ark-proto/gen/ts ./ark-proto/gen/ts
-COPY ark-web-console/package.json ark-web-console/package-lock.json ./ark-web-console/
+COPY ark-web-console/package.json ark-web-console/bun.lock ./ark-web-console/
 WORKDIR /src/ark-web-console
-RUN npm ci
-COPY ark-web-console/ ./
+RUN bun install --frozen-lockfile
+COPY ark-web-console/index.html ark-web-console/tsconfig.json ark-web-console/vite.config.ts ark-web-console/playwright.config.ts ./
+COPY ark-web-console/src ./src
+COPY ark-web-console/tests ./tests
 ARG VITE_API_BASE_URL=""
 ENV VITE_API_BASE_URL=${VITE_API_BASE_URL}
-RUN npm run build
+RUN bun run build
 
 FROM nginx:1.27-alpine
 RUN apk add --no-cache openssl \
