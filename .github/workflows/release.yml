@@ -73,8 +73,15 @@ jobs:
       - name: Verify Docker image runtime
         run: |
           docker run --rm --entrypoint sh ark-web-console:ci -c "test -s /usr/share/nginx/html/index.html && ls /usr/share/nginx/html/assets/*.js >/dev/null"
-          docker run -d --rm --name ark-web-console-smoke -p 18080:8080 -p 18443:8443 ark-web-console:ci
-          trap 'docker stop ark-web-console-smoke >/dev/null 2>&1 || true' EXIT
+          docker run -d --name ark-web-console-smoke -e ARK_CONTROL_PLANE_UPSTREAM=https://127.0.0.1:8443 -p 18080:8080 -p 18443:8443 ark-web-console:ci
+          cleanup() {
+            status=$?
+            if [ "$status" -ne 0 ]; then
+              docker logs ark-web-console-smoke || true
+            fi
+            docker rm -f ark-web-console-smoke >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
           for i in $(seq 1 20); do
             if [ "$(curl -fsS http://127.0.0.1:18080/healthz 2>/dev/null || true)" = "ok" ]; then
               break
