@@ -8,19 +8,19 @@ Oxide + Linear high-density management console for Ark Private Cloud OS (Phase 1
 - Tailwind CSS (`Ark Oxide Dark` Electric Violet zero-green design tokens)
 - Zustand (`TransactionStore` + `ClusterStore`)
 - ConnectRPC (`@connectrpc/connect`, `@connectrpc/connect-web`, `@bufbuild/protobuf`) wired to `@ark/proto` (`../ark-proto/gen/ts`)
-- Playwright E2E suite (`tests/e2e/ark-core.spec.ts`)
+- Playwright & e2e suites (`tests/e2e/ark-core.spec.ts`, `tests/e2e/phase5.e2e.ts`)
 
 ## Development
 
 ```bash
-npm install
-npm run dev
+bun install --frozen-lockfile
+bun run dev
 ```
 
 ## Verification
 
 ```bash
-npx tsc --noEmit
-npm run build
-npx playwright test
+bunx tsc --noEmit
+bun run build
+bun ./node_modules/.bin/e2e run --strict-cache
 ```
