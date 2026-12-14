@@ -139,7 +139,7 @@ export function AppShell({ children, inspector }: AppShellProps) {
         >
           <span className="flex items-center gap-2 truncate">
             <Search className="h-3 w-3 shrink-0 text-[#71717a]" />
-            <span className="truncate">Jump to VM, Pod, Subnet, IP, Node...</span>
+            <span className="truncate">Jump or Ask Jev AI...</span>
           </span>
           <kbd className="mono-telemetry rounded-[4px] border border-[#27272a] bg-[#18181b] px-1.5 py-0.5 text-[10px] text-[#a1a1aa]">
             ⌘K

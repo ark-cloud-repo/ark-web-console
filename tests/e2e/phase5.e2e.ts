@@ -38,6 +38,8 @@ interface Phase5MockState {
   delayNextCommitMs: number;
   delayNextValidateMs: number;
   failNextValidateMessage: string;
+  delayCompileMsByPrompt: Record<string, number>;
+  compileCalls: string[];
   delayGetTopologyMsByTenant: Record<string, number>;
   delayRewireMsByTenant: Record<string, number>;
   delayRefreshMsByTenant: Record<string, number>;
@@ -66,6 +68,8 @@ function createPhase5State(): Phase5MockState {
     delayNextCommitMs: 0,
     delayNextValidateMs: 0,
     failNextValidateMessage: "",
+    delayCompileMsByPrompt: {},
+    compileCalls: [],
     delayGetTopologyMsByTenant: {},
     delayRewireMsByTenant: {},
     delayRefreshMsByTenant: {},
@@ -753,6 +757,17 @@ async function mountPhase5Mocks(browser: Browser, state: Phase5MockState) {
       const reqTenant = String(body.tenantId || "prod-core");
       const reqHeadRev = state.headRevByTenant[reqTenant] ?? state.headRev;
       const prompt = String(body.prompt ?? "app-01");
+      state.compileCalls.push(prompt);
+      let compileDelayMs = 0;
+      for (const [needle, ms] of Object.entries(state.delayCompileMsByPrompt)) {
+        if (ms > 0 && prompt.includes(needle)) {
+          compileDelayMs = ms;
+          break;
+        }
+      }
+      if (compileDelayMs > 0) {
+        await new Promise((r) => setTimeout(r, compileDelayMs));
+      }
       const isSecondDraft = prompt.includes("app-02");
       const target = isSecondDraft ? "app-02" : prompt.includes("app-01") ? "app-01" : "jev-vm-01";
       const ghostId = isSecondDraft ? "ghost-e2e-002" : "ghost-e2e-001";
@@ -973,7 +988,7 @@ async function mountPhase5Mocks(browser: Browser, state: Phase5MockState) {
   });
 }
 
-describe("Ark Phase 5 Draft Cart & Patch-Bay Console", () => {
+describe("Ark Phase 5 UX Console", () => {
   let state: Phase5MockState;
 
   beforeEach(async ({ app, browser }) => {
@@ -1031,6 +1046,34 @@ describe("Ark Phase 5 Draft Cart & Patch-Bay Console", () => {
     await expect(screen.getByTestId("sync-status-pill")).toContainText("rev-004");
   });
 
+  test("locks Commit button until Jev Ghost Blueprint is explicitly confirmed", async ({ screen }) => {
+    await screen.getByRole("button", "Open Quick Jumper").tap();
+    await screen.getByTestId("cmdk-mode-jev").tap();
+    await screen.getByTestId("jev-prompt-input").fill("Create 4 vCPU VM app-01 in subnet sub-prod");
+    await screen.getByTestId("jev-compile-btn").tap();
+    await screen.getByTestId("jev-ghost-preview").waitFor();
+
+    await screen.getByTestId("jev-stage-btn").tap();
+    await screen.getByTestId("ghost-safety-card").waitFor();
+
+    await expect(screen.getByTestId("draft-commit-btn")).toBeDisabled();
+  });
+
+  test("commits Jev AI Ghost Blueprint after explicit operator confirmation", async ({ screen }) => {
+    await screen.getByRole("button", "Open Quick Jumper").tap();
+    await screen.getByTestId("cmdk-mode-jev").tap();
+    await screen.getByTestId("jev-prompt-input").fill("Create 4 vCPU VM app-01 in subnet sub-prod");
+    await screen.getByTestId("jev-compile-btn").tap();
+    await screen.getByTestId("jev-ghost-preview").waitFor();
+    await screen.getByTestId("jev-stage-btn").tap();
+    await screen.getByTestId("ghost-safety-card").waitFor();
+
+    await screen.getByTestId("ghost-confirm-checkbox").check();
+    await screen.getByTestId("draft-commit-btn").tap();
+
+    await expect(screen.getByRole("cell", "app-01")).toBeVisible();
+  });
+
   test("enforces Zero-Green Electric Violet palette with zero green styles", async ({ browser, screen }) => {
     await screen.getByTestId("sync-status-pill").waitFor();
 
@@ -1054,6 +1097,60 @@ describe("Ark Phase 5 Draft Cart & Patch-Bay Console", () => {
     });
 
     await expect(greenNodes).toHaveLength(0);
+  });
+
+  test("preserves ghost provenance across cart edits and requires revalidation before commit", async ({ screen }) => {
+    await screen.getByRole("button", "Open Quick Jumper").tap();
+    await screen.getByTestId("cmdk-mode-jev").tap();
+    await screen.getByTestId("jev-prompt-input").fill("Create 4 vCPU VM app-01 in subnet sub-prod");
+    await screen.getByTestId("jev-compile-btn").tap();
+    await screen.getByTestId("jev-ghost-preview").waitFor();
+    await screen.getByTestId("jev-stage-btn").tap();
+    await screen.getByTestId("ghost-safety-card").waitFor();
+
+    await screen.getByRole("button", "Close Draft Cart").tap();
+    await screen.getByRole("button", "New Workload").tap();
+    await screen.getByLabel("Workload Name").fill("vm-extra-01");
+    await screen.getByLabel("Static IP").fill("10.20.1.66");
+    await screen.getByRole("button", "Stage to Draft Cart").tap();
+
+    await screen.getByTestId("ghost-revalidation-banner").waitFor();
+    await expect(screen.getByTestId("ghost-confirm-checkbox")).toBeDisabled();
+    await expect(screen.getByTestId("draft-commit-btn")).toBeDisabled();
+
+    await screen.getByTestId("draft-validate-btn").tap();
+    await screen.getByTestId("draft-validation-status").waitFor();
+    await screen.getByTestId("ghost-confirm-checkbox").check();
+    await screen.getByTestId("draft-commit-btn").tap();
+
+    await expect(screen.getByRole("cell", "vm-extra-01")).toBeVisible();
+    await expect(state.lastValidatePayload?.ghostDraftId).toBe("ghost-e2e-001");
+    await expect(state.lastCommitPayload?.ghostDraftId).toBe("ghost-e2e-001");
+    await expect(state.lastCommitPayload?.ghostConfirmed).toBe(true);
+    await expect(state.lastCommitPayload?.expectedHeadRevisionId).toBe("rev-002");
+    await expect((state.lastCommitPayload?.operations as unknown[]).length).toBe(2);
+  });
+
+  test("preserves existing normal cart ops when staging Jev ghost blueprint", async ({ screen }) => {
+    await screen.getByTestId("tx-mode-toggle").tap();
+    await screen.getByRole("button", "New Workload").tap();
+    await screen.getByLabel("Workload Name").fill("vm-normal-first");
+    await screen.getByLabel("Static IP").fill("10.20.1.51");
+    await screen.getByRole("button", "Stage to Draft Cart").tap();
+    await screen.getByTestId("draft-op-vm-normal-first").waitFor();
+
+    await screen.getByRole("button", "Close Draft Cart").tap();
+    await screen.getByRole("button", "Open Quick Jumper").tap();
+    await screen.getByTestId("cmdk-mode-jev").tap();
+    await screen.getByTestId("jev-prompt-input").fill("Create 4 vCPU VM app-01 in subnet sub-prod");
+    await screen.getByTestId("jev-compile-btn").tap();
+    await screen.getByTestId("jev-ghost-preview").waitFor();
+    await screen.getByTestId("jev-stage-btn").tap();
+
+    await expect(screen.getByTestId("draft-op-vm-normal-first")).toBeVisible();
+    await expect(screen.getByTestId("draft-op-app-01")).toBeVisible();
+    await screen.getByTestId("ghost-revalidation-banner").waitFor();
+    await expect(screen.getByTestId("draft-commit-btn")).toBeDisabled();
   });
 
   test("ignores delayed stale Time-Machine responses after rapid scrub", async ({ screen }) => {
@@ -1096,6 +1193,57 @@ describe("Ark Phase 5 Draft Cart & Patch-Bay Console", () => {
     await expect(screen.getByTestId("draft-cart-drawer")).toHaveCount(0);
   });
 
+  test("prevents mixing two Ghost drafts and keeps ordinary ops when replacing", async ({ screen }) => {
+    await screen.getByTestId("tx-mode-toggle").tap();
+    await screen.getByRole("button", "New Workload").tap();
+    await screen.getByLabel("Workload Name").fill("vm-normal-keep");
+    await screen.getByLabel("Static IP").fill("10.20.1.51");
+    await screen.getByRole("button", "Stage to Draft Cart").tap();
+    await screen.getByTestId("draft-op-vm-normal-keep").waitFor();
+
+    await screen.getByRole("button", "Close Draft Cart").tap();
+    await screen.getByRole("button", "Open Quick Jumper").tap();
+    await screen.getByTestId("cmdk-mode-jev").tap();
+    await screen.getByTestId("jev-prompt-input").fill("Create 4 vCPU VM app-01 in subnet sub-prod");
+    await screen.getByTestId("jev-compile-btn").tap();
+    await screen.getByTestId("jev-ghost-preview").waitFor();
+    await screen.getByTestId("jev-stage-btn").tap();
+    await screen.getByTestId("draft-op-app-01").waitFor();
+
+    await screen.getByRole("button", "Close Draft Cart").tap();
+    await screen.getByRole("button", "Open Quick Jumper").tap();
+    await screen.getByTestId("cmdk-mode-jev").tap();
+    await screen.getByTestId("jev-prompt-input").fill("Create 4 vCPU VM app-02 in subnet sub-prod");
+    await screen.getByTestId("jev-compile-btn").tap();
+    await screen.getByTestId("jev-ghost-conflict-banner").waitFor();
+    await screen.getByTestId("jev-keep-cart-btn").tap();
+
+    await screen.getByTestId("draft-cart-trigger").tap();
+    await expect(screen.getByTestId("draft-op-vm-normal-keep")).toBeVisible();
+    await expect(screen.getByTestId("draft-op-app-01")).toBeVisible();
+    await expect(screen.getByTestId("draft-op-app-02")).toHaveCount(0);
+
+    await screen.getByRole("button", "Close Draft Cart").tap();
+    await screen.getByRole("button", "Open Quick Jumper").tap();
+    await screen.getByTestId("cmdk-mode-jev").tap();
+    await screen.getByTestId("jev-prompt-input").fill("Create 4 vCPU VM app-02 in subnet sub-prod");
+    await screen.getByTestId("jev-compile-btn").tap();
+    await screen.getByTestId("jev-ghost-conflict-banner").waitFor();
+    await screen.getByTestId("jev-replace-ghost-btn").tap();
+
+    await expect(screen.getByTestId("draft-op-vm-normal-keep")).toBeVisible();
+    await expect(screen.getByTestId("draft-op-app-02")).toBeVisible();
+    await expect(screen.getByTestId("draft-op-app-01")).toHaveCount(0);
+
+    await screen.getByTestId("draft-validate-btn").tap();
+    await screen.getByTestId("draft-validation-status").waitFor();
+    await expect(state.lastValidatePayload?.ghostDraftId).toBe("ghost-e2e-002");
+    const sentOps = (state.lastValidatePayload?.operations as Array<Record<string, unknown>>) ?? [];
+    await expect(sentOps.some((o) => o.sourceGhostDraftId === "ghost-e2e-001")).toBe(false);
+    await expect(sentOps.filter((o) => o.sourceGhostDraftId === "ghost-e2e-002")).toHaveLength(1);
+    await expect(sentOps).toHaveLength(2);
+  });
+
   test("preserves ops queued while a batch commit is in flight", async ({ screen }) => {
     await screen.getByTestId("tx-mode-toggle").tap();
     await screen.getByRole("button", "New Workload").tap();
@@ -1123,13 +1271,15 @@ describe("Ark Phase 5 Draft Cart & Patch-Bay Console", () => {
     await expect(screen.getByTestId("draft-commit-btn")).toBeDisabled();
   });
 
-  test("isolates Draft Cart state per tenant across tenant switches", async ({ screen }) => {
+  test("isolates Draft Cart and Ghost blueprint state per tenant across tenant switches", async ({ screen }) => {
     await screen.getByTestId("tx-mode-toggle").tap();
-    await screen.getByRole("button", "New Workload").tap();
-    await screen.getByLabel("Workload Name").fill("vm-prod-only");
-    await screen.getByLabel("Static IP").fill("10.20.1.77");
-    await screen.getByRole("button", "Stage to Draft Cart").tap();
-    await screen.getByTestId("draft-op-vm-prod-only").waitFor();
+    await screen.getByRole("button", "Open Quick Jumper").tap();
+    await screen.getByTestId("cmdk-mode-jev").tap();
+    await screen.getByTestId("jev-prompt-input").fill("Create 4 vCPU VM app-01 in subnet sub-prod");
+    await screen.getByTestId("jev-compile-btn").tap();
+    await screen.getByTestId("jev-ghost-preview").waitFor();
+    await screen.getByTestId("jev-stage-btn").tap();
+    await screen.getByTestId("draft-op-app-01").waitFor();
     await expect(screen.getByTestId("draft-cart-trigger")).toContainText("Draft Cart (1)");
     await screen.getByRole("button", "Close Draft Cart").tap();
 
@@ -1139,7 +1289,8 @@ describe("Ark Phase 5 Draft Cart & Patch-Bay Console", () => {
 
     await screen.getByTestId("draft-cart-trigger").tap();
     await expect(screen.getByTestId("draft-cart-drawer")).toContainText("tenant: staging-edge");
-    await expect(screen.getByTestId("draft-op-vm-prod-only")).toHaveCount(0);
+    await expect(screen.getByTestId("draft-op-app-01")).toHaveCount(0);
+    await expect(screen.getByTestId("ghost-safety-card")).toHaveCount(0);
     await screen.getByRole("button", "Close Draft Cart").tap();
 
     await screen.getByRole("button", "New Workload").tap();
@@ -1154,23 +1305,28 @@ describe("Ark Phase 5 Draft Cart & Patch-Bay Console", () => {
     const stageValOps = (state.lastValidatePayload?.operations as Array<Record<string, unknown>>) ?? [];
     await expect(stageValOps).toHaveLength(1);
     await expect(stageValOps[0]?.tenantId).toBe("staging-edge");
+    await expect(state.lastValidatePayload?.ghostDraftId ?? "").toBe("");
     await screen.getByRole("button", "Close Draft Cart").tap();
 
     await screen.getByLabel("Active Tenant").selectOption({ value: "prod-core" });
     await expect(screen.getByTestId("draft-cart-trigger")).toContainText("Draft Cart (1)");
     await screen.getByTestId("draft-cart-trigger").tap();
     await expect(screen.getByTestId("draft-cart-drawer")).toContainText("tenant: prod-core");
-    await expect(screen.getByTestId("draft-op-vm-prod-only")).toBeVisible();
+    await expect(screen.getByTestId("ghost-safety-card")).toBeVisible();
+    await expect(screen.getByTestId("draft-op-app-01")).toBeVisible();
     await expect(screen.getByTestId("draft-op-vm-stage-only")).toHaveCount(0);
 
     await screen.getByTestId("draft-validate-btn").tap();
     await screen.getByTestId("draft-validation-status").waitFor();
+    await screen.getByTestId("ghost-confirm-checkbox").check();
     await screen.getByTestId("draft-commit-btn").tap();
-    await expect(screen.getByRole("cell", "vm-prod-only")).toBeVisible();
+    await expect(screen.getByRole("cell", "app-01")).toBeVisible();
 
     const prodCommitOps = (state.lastCommitPayload?.operations as Array<Record<string, unknown>>) ?? [];
     await expect(prodCommitOps).toHaveLength(1);
     await expect(prodCommitOps[0]?.tenantId).toBe("prod-core");
+    await expect(state.lastCommitPayload?.ghostDraftId).toBe("ghost-e2e-001");
+    await expect(state.lastCommitPayload?.ghostConfirmed).toBe(true);
     await expect(state.lastCommitPayload?.expectedHeadRevisionId).toBe("rev-002");
 
     await screen.getByLabel("Active Tenant").selectOption({ value: "staging-edge" });
@@ -1183,6 +1339,7 @@ describe("Ark Phase 5 Draft Cart & Patch-Bay Console", () => {
     const stageCommitOps = (state.lastCommitPayload?.operations as Array<Record<string, unknown>>) ?? [];
     await expect(stageCommitOps).toHaveLength(1);
     await expect(stageCommitOps[0]?.tenantId).toBe("staging-edge");
+    await expect(state.lastCommitPayload?.ghostDraftId ?? "").toBe("");
     await expect(state.lastCommitPayload?.expectedHeadRevisionId).toBe("rev-staging-01");
   });
 
@@ -1505,6 +1662,33 @@ describe("Ark Phase 5 Draft Cart & Patch-Bay Console", () => {
     await expect(screen.getByTestId("sync-status-pill")).not.toContainText("rev-005");
     await expect(screen.getByTestId("sync-status-pill")).toContainText("rev-st");
     await expect(screen.getByRole("cell", "vol-prod-ok")).toHaveCount(0);
+  });
+
+  test("blocks duplicate Enter compile while in flight and discards delayed earlier Jev blueprint response", async ({ screen }) => {
+    await screen.getByRole("button", "Open Quick Jumper").tap();
+    await screen.getByTestId("cmdk-mode-jev").tap();
+    const promptInput = screen.getByTestId("jev-prompt-input");
+    await promptInput.fill("Create 4 vCPU VM app-01 in subnet sub-prod");
+    state.delayCompileMsByPrompt["app-01"] = 500;
+
+    await promptInput.press("Enter");
+    await promptInput.press("Enter");
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    await expect(state.compileCalls).toHaveLength(1);
+
+    await promptInput.fill("Create 4 vCPU VM app-02 in subnet sub-prod");
+    await promptInput.press("Enter");
+    await expect(screen.getByTestId("jev-ghost-preview")).toBeVisible();
+    await expect(screen.getByTestId("jev-ghost-preview")).toContainText("app-02");
+
+    await new Promise((resolve) => setTimeout(resolve, 650));
+    await expect(screen.getByTestId("jev-ghost-preview")).toContainText("app-02");
+    await expect(screen.getByTestId("jev-ghost-preview")).not.toContainText("app-01");
+    await expect(state.compileCalls).toHaveLength(2);
+
+    await screen.getByTestId("jev-stage-btn").tap();
+    await expect(screen.getByTestId("draft-op-app-02")).toBeVisible();
+    await expect(screen.getByTestId("draft-op-app-01")).toHaveCount(0);
   });
 
   test("ignores delayed NetworksView subnet immediate commit across same-tenant navigation unmount and remount", async ({ screen }) => {

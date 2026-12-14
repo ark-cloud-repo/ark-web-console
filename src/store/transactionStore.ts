@@ -2,6 +2,8 @@ import { create, type JsonObject } from "@bufbuild/protobuf";
 import { create as createStore } from "zustand";
 import {
   type CommitTransactionResponse,
+  type CompileIntentResponse,
+  DecisionEngineSource,
   type OperationAction,
   type ResourceKind,
   type TransactionOperation,
@@ -13,6 +15,18 @@ import { transactionClient } from "../api/client";
 
 const DEFAULT_TENANT_ID = "prod-core";
 
+export interface GhostDraftContext {
+  ghostDraftId: string;
+  operationsDigest: string;
+  headRevisionId: string;
+  decisionSummary: string;
+  engineSource: DecisionEngineSource;
+  modelId: string;
+  fallbackReason: string;
+  ghostConfirmed: boolean;
+  needsRevalidation: boolean;
+}
+
 export interface DraftCartEntry {
   localId: string;
   operation: TransactionOperation;
@@ -22,6 +36,8 @@ export interface CommitTransactionOptions {
   mode?: TransactionMode;
   tenantId?: string;
   expectedHeadRevisionId?: string;
+  ghostDraftId?: string;
+  ghostConfirmed?: boolean;
   fromDraftQueue?: boolean;
   submittedLocalIds?: string[];
 }
@@ -38,6 +54,7 @@ export interface TenantCartState {
   lastValidation: ValidateTransactionResponse | null;
   expectedHeadRevisionId: string;
   executionOrderIds: string[];
+  activeGhostDraft: GhostDraftContext | null;
   lastError: string | null;
 }
 
@@ -54,6 +71,14 @@ export interface TransactionState extends TenantCartState {
   removeFromDraft: (operationId: string, tenantId?: string) => void;
   clearDraft: (tenantId?: string) => void;
   clearValidation: (tenantId?: string) => void;
+  stageGhostBlueprint: (
+    resp: CompileIntentResponse,
+    tenantId?: string,
+    opts?: { replaceExistingGhost?: boolean }
+  ) => boolean;
+  getConflictingGhostDraftId: (nextGhostId: string, tenantId?: string) => string | null;
+  setGhostConfirmed: (confirmed: boolean, tenantId?: string) => void;
+  clearGhostDraft: (tenantId?: string) => void;
   validateSingleOperation: (
     ops: TransactionOperation[],
     comment?: string,
@@ -93,6 +118,7 @@ function emptyTenantCart(): TenantCartState {
     lastValidation: null,
     expectedHeadRevisionId: "",
     executionOrderIds: [],
+    activeGhostDraft: null,
     lastError: null,
   };
 }
@@ -115,6 +141,7 @@ function projectCartFields(cart: TenantCartState): TenantCartState {
     lastValidation: cart.lastValidation,
     expectedHeadRevisionId: cart.expectedHeadRevisionId,
     executionOrderIds: cart.executionOrderIds,
+    activeGhostDraft: cart.activeGhostDraft,
     lastError: cart.lastError,
   };
 }
@@ -245,6 +272,14 @@ export const useTransactionStore = createStore<TransactionState>((set, get) => {
           validatedTenantId: "",
           expectedHeadRevisionId: "",
           executionOrderIds: [],
+          activeGhostDraft: cart.activeGhostDraft
+            ? {
+                ...cart.activeGhostDraft,
+                ghostConfirmed: false,
+                needsRevalidation: true,
+                headRevisionId: "",
+              }
+            : null,
           lastValidation: null,
           lastError: null,
         };
@@ -263,6 +298,18 @@ export const useTransactionStore = createStore<TransactionState>((set, get) => {
               (entry) => entry.operation.operationId !== operationOrLocalId
             );
         const nextQueue = nextEntries.map((entry) => entry.operation);
+        const hasGhostOps = nextQueue.some((item) => Boolean(item.sourceGhostDraftId));
+        const nextGhost =
+          nextQueue.length === 0 || (cart.activeGhostDraft && !hasGhostOps)
+            ? null
+            : cart.activeGhostDraft
+              ? {
+                  ...cart.activeGhostDraft,
+                  ghostConfirmed: false,
+                  needsRevalidation: true,
+                  headRevisionId: "",
+                }
+              : null;
         return {
           ...cart,
           draftEntries: nextEntries,
@@ -272,6 +319,7 @@ export const useTransactionStore = createStore<TransactionState>((set, get) => {
           validatedTenantId: "",
           expectedHeadRevisionId: "",
           executionOrderIds: [],
+          activeGhostDraft: nextGhost,
           lastValidation: null,
           lastError: null,
         };
@@ -288,6 +336,7 @@ export const useTransactionStore = createStore<TransactionState>((set, get) => {
         validatedTenantId: "",
         executionOrderIds: [],
         expectedHeadRevisionId: "",
+        activeGhostDraft: null,
         lastValidation: null,
         lastError: null,
       })),
@@ -300,6 +349,142 @@ export const useTransactionStore = createStore<TransactionState>((set, get) => {
         validatedTenantId: "",
         expectedHeadRevisionId: "",
         lastError: null,
+      })),
+
+    getConflictingGhostDraftId: (nextGhostId, tenantId) => {
+      const trimmed = nextGhostId.trim();
+      if (!trimmed) return null;
+      const state = get();
+      const targetTenant = normalizeTenantId(tenantId, state.activeTenantId);
+      const cart = state.cartsByTenant[targetTenant] ?? emptyTenantCart();
+      const existingIds = new Set<string>();
+      const activeId = cart.activeGhostDraft?.ghostDraftId?.trim();
+      if (activeId) {
+        existingIds.add(activeId);
+      }
+      for (const op of cart.draftQueue) {
+        const id = op.sourceGhostDraftId?.trim();
+        if (id) {
+          existingIds.add(id);
+        }
+      }
+      for (const id of existingIds) {
+        if (id !== trimmed) {
+          return id;
+        }
+      }
+      return null;
+    },
+
+    stageGhostBlueprint: (resp, tenantId, opts) => {
+      const state = get();
+      const targetTenant = normalizeTenantId(tenantId, state.activeTenantId);
+      const ghostId = resp.ghostPreview?.ghostDraftId?.trim() ?? "";
+      if (!ghostId || resp.operations.length === 0 || !resp.validation?.valid) {
+        applyTenantUpdate(targetTenant, (cart) => ({
+          ...cart,
+          lastError:
+            resp.validation?.results.find((r) => !r.passed)?.errorMessage ||
+            "Ghost blueprint failed dry-run validation or is missing ghost_draft_id",
+        }));
+        return false;
+      }
+
+      const mismatch = findCrossTenantOp(resp.operations, targetTenant);
+      if (mismatch) {
+        applyTenantUpdate(targetTenant, (cart) => ({
+          ...cart,
+          lastError: `Cross-tenant Ghost operation blocked (${mismatch.tenantId} != ${targetTenant}).`,
+        }));
+        return false;
+      }
+
+      const conflictingId = get().getConflictingGhostDraftId(ghostId, targetTenant);
+      if (conflictingId && !opts?.replaceExistingGhost) {
+        applyTenantUpdate(targetTenant, (cart) => ({
+          ...cart,
+          lastError: `Draft cart already contains Ghost blueprint ${conflictingId}; replace it or keep current cart before staging ${ghostId}.`,
+        }));
+        return false;
+      }
+
+      const targetCart = state.cartsByTenant[targetTenant] ?? emptyTenantCart();
+      const baseEntries = opts?.replaceExistingGhost
+        ? targetCart.draftEntries.filter(
+            (entry) => !entry.operation.sourceGhostDraftId?.trim()
+          )
+        : targetCart.draftEntries;
+      const existingIds = new Set(baseEntries.map((entry) => entry.operation.operationId));
+      const stampedEntries: DraftCartEntry[] = resp.operations.map((op) => {
+        let nextId = op.operationId || crypto.randomUUID();
+        if (existingIds.has(nextId)) {
+          nextId = `${nextId}-${crypto.randomUUID().slice(0, 8)}`;
+        }
+        existingIds.add(nextId);
+        const normalizedOp = create(TransactionOperationSchema, {
+          ...op,
+          operationId: nextId,
+          tenantId: op.tenantId?.trim() || targetTenant,
+          sourceGhostDraftId: ghostId,
+        });
+        return {
+          localId: nextDraftLocalId(),
+          operation: normalizedOp,
+        };
+      });
+
+      const hadExisting = baseEntries.length > 0;
+      const mergedEntries = [...baseEntries, ...stampedEntries];
+      const mergedQueue = mergedEntries.map((entry) => entry.operation);
+      const nextVersion = targetCart.cartVersion + 1;
+      const initialHead =
+        resp.ghostPreview?.headRevisionId || resp.validation?.headRevisionId || "";
+
+      applyTenantUpdate(
+        targetTenant,
+        (cart) => ({
+          ...cart,
+          draftComment: cart.draftComment || resp.comment || "Jev Ghost Blueprint",
+          draftEntries: mergedEntries,
+          draftQueue: mergedQueue,
+          cartVersion: nextVersion,
+          lastValidation: hadExisting ? null : (resp.validation ?? null),
+          expectedHeadRevisionId: hadExisting ? "" : initialHead,
+          validatedCartVersion: hadExisting ? null : nextVersion,
+          validatedTenantId: hadExisting ? "" : targetTenant,
+          executionOrderIds: hadExisting ? [] : (resp.validation?.executionOrderIds ?? []),
+          activeGhostDraft: {
+            ghostDraftId: ghostId,
+            operationsDigest: resp.ghostPreview?.operationsDigest ?? "",
+            headRevisionId: hadExisting ? "" : initialHead,
+            decisionSummary: resp.ghostPreview?.decisionSummary ?? "",
+            engineSource: resp.engineSource,
+            modelId: resp.modelId,
+            fallbackReason: resp.fallbackReason,
+            ghostConfirmed: false,
+            needsRevalidation: hadExisting,
+          },
+          lastError: null,
+        }),
+        targetTenant === state.activeTenantId
+          ? { mode: TransactionMode.STAGED, cartOpen: true }
+          : undefined
+      );
+      return true;
+    },
+
+    setGhostConfirmed: (confirmed, tenantId) =>
+      applyTenantUpdate(tenantId, (cart) => ({
+        ...cart,
+        activeGhostDraft: cart.activeGhostDraft
+          ? { ...cart.activeGhostDraft, ghostConfirmed: confirmed }
+          : null,
+      })),
+
+    clearGhostDraft: (tenantId) =>
+      applyTenantUpdate(tenantId, (cart) => ({
+        ...cart,
+        activeGhostDraft: null,
       })),
 
     validateSingleOperation: async (ops, comment = "", modeOverride) => {
@@ -333,6 +518,7 @@ export const useTransactionStore = createStore<TransactionState>((set, get) => {
           (cartValidationSeqByTenant[targetTenant] ?? 0) + 1);
       const startCart = state.cartsByTenant[targetTenant] ?? emptyTenantCart();
       const startVersion = startCart.cartVersion;
+      const activeGhost = startCart.activeGhostDraft;
       applyTenantUpdate(targetTenant, (cart) => ({
         ...cart,
         validating: true,
@@ -344,7 +530,7 @@ export const useTransactionStore = createStore<TransactionState>((set, get) => {
           mode: reqMode,
           comment,
           operations: ops,
-          ghostDraftId: "",
+          ghostDraftId: activeGhost?.ghostDraftId ?? "",
         });
         const latestCart = get().cartsByTenant[targetTenant] ?? emptyTenantCart();
         if (
@@ -360,15 +546,28 @@ export const useTransactionStore = createStore<TransactionState>((set, get) => {
           return response;
         }
         const validWithHead = response.valid && Boolean(response.headRevisionId);
-        applyTenantUpdate(targetTenant, (cart) => ({
-          ...cart,
-          validating: false,
-          lastValidation: response,
-          expectedHeadRevisionId: validWithHead ? response.headRevisionId : "",
-          validatedCartVersion: validWithHead ? startVersion : null,
-          validatedTenantId: validWithHead ? targetTenant : "",
-          executionOrderIds: response.executionOrderIds,
-        }));
+        applyTenantUpdate(targetTenant, (cart) => {
+          const nextGhost = activeGhost
+            ? {
+                ...activeGhost,
+                ghostDraftId: response.ghostDraftId || activeGhost.ghostDraftId,
+                operationsDigest: response.operationsDigest || activeGhost.operationsDigest,
+                headRevisionId: response.valid ? response.headRevisionId : "",
+                needsRevalidation: !response.valid,
+                ghostConfirmed: false,
+              }
+            : null;
+          return {
+            ...cart,
+            validating: false,
+            lastValidation: response,
+            expectedHeadRevisionId: validWithHead ? response.headRevisionId : "",
+            validatedCartVersion: validWithHead ? startVersion : null,
+            validatedTenantId: validWithHead ? targetTenant : "",
+            executionOrderIds: response.executionOrderIds,
+            activeGhostDraft: nextGhost,
+          };
+        });
         return response;
       } catch (err) {
         const message = err instanceof Error ? err.message : "Validation request failed";
@@ -440,14 +639,16 @@ export const useTransactionStore = createStore<TransactionState>((set, get) => {
       const expectedHead =
         opts?.expectedHeadRevisionId ??
         (reqMode === TransactionMode.STAGED ? targetCart.expectedHeadRevisionId : "");
+      const ghostId = opts?.ghostDraftId ?? "";
+      const ghostConfirmed = opts?.ghostConfirmed ?? false;
       try {
         const response = await transactionClient.commitTransaction({
           mode: reqMode,
           comment,
           operations: ops,
           expectedHeadRevisionId: expectedHead,
-          ghostDraftId: "",
-          ghostConfirmed: false,
+          ghostDraftId: ghostId,
+          ghostConfirmed,
         });
         if (opts?.fromDraftQueue) {
           const isActive = get().activeTenantId === targetTenant;
@@ -470,9 +671,14 @@ export const useTransactionStore = createStore<TransactionState>((set, get) => {
                 validatedTenantId: "",
                 executionOrderIds: [],
                 expectedHeadRevisionId: "",
+                activeGhostDraft: null,
                 lastValidation: null,
               };
             }
+            const activeId = cur.activeGhostDraft?.ghostDraftId?.trim() ?? "";
+            const keepsGhost =
+              Boolean(activeId) &&
+              remaining.some((op) => op.sourceGhostDraftId?.trim() === activeId);
             if (isActive) nextCartOpen = true;
             return {
               ...cur,
@@ -485,6 +691,15 @@ export const useTransactionStore = createStore<TransactionState>((set, get) => {
               executionOrderIds: [],
               expectedHeadRevisionId: "",
               lastValidation: null,
+              activeGhostDraft:
+                keepsGhost && cur.activeGhostDraft
+                  ? {
+                      ...cur.activeGhostDraft,
+                      headRevisionId: "",
+                      ghostConfirmed: false,
+                      needsRevalidation: true,
+                    }
+                  : null,
             };
           });
           if (nextCartOpen !== undefined && get().activeTenantId === targetTenant) {
