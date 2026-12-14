@@ -21,6 +21,7 @@ import {
 import { TransactionMode } from "@ark/proto/ark/v1/transaction_pb";
 import { networkClient, networkDiagnosticsClient, patchBayClient } from "../api/client";
 import { useClusterStore } from "../store/clusterStore";
+import { useTransactionStore } from "../store/transactionStore";
 
 interface FlowNicInfo {
   nicName: string;
@@ -164,6 +165,10 @@ export function PatchBayCanvas() {
   const refreshAll = useClusterStore((s) => s.refreshAll);
   const applyMutationReceipt = useClusterStore((s) => s.applyMutationReceipt);
 
+  const txMode = useTransactionStore((s) => s.mode);
+  const addToDraft = useTransactionStore((s) => s.addToDraft);
+  const setCartOpen = useTransactionStore((s) => s.setCartOpen);
+
   const [topologyState, setTopologyState] = useState<{
     tenantId: string;
     topology: NetworkTopology;
@@ -185,7 +190,6 @@ export function PatchBayCanvas() {
     () => subnets.filter((s) => !s.tenantId || s.tenantId === activeTenant),
     [subnets, activeTenant]
   );
-
   const [streamStatus, setStreamStatus] = useState<"streaming" | "connecting" | "error">(
     "connecting"
   );
@@ -493,30 +497,55 @@ export function PatchBayCanvas() {
           workloadId,
           nicName,
           targetSubnetId,
-          mode: TransactionMode.IMMEDIATE,
-          dryRunOnly: false,
+          mode: txMode,
+          dryRunOnly: txMode === TransactionMode.STAGED,
         },
         { signal: controller.signal }
       );
       if (isStale()) return;
-      applyMutationReceipt(res.receipt, undefined, reqTenant);
-      const updatedTopo = await networkClient.getTopology(
-        {
-          tenantId: reqTenant,
-          vpcId: "",
-        },
-        { signal: controller.signal }
-      );
-      if (isStale()) return;
-      if (updatedTopo.topology) {
-        setTopologyState({ tenantId: reqTenant, topology: updatedTopo.topology });
+      if (txMode === TransactionMode.STAGED) {
+        if (!res.validation?.valid || !res.stagedOperation) {
+          const failed = res.validation?.results.find((r) => !r.passed);
+          setFeedback({
+            ok: false,
+            text:
+              failed?.errorMessage ||
+              "Staged NIC rewire validation failed; draft cart unchanged",
+          });
+          return;
+        }
+        if (!addToDraft(res.stagedOperation, reqTenant)) {
+          setFeedback({
+            ok: false,
+            text: "Cross-tenant NIC rewire operation blocked for active tenant",
+          });
+          return;
+        }
+        setCartOpen(true);
+        setFeedback({
+          ok: true,
+          text: `Staged NIC rewire (${nicName} -> ${targetSubnetId}, IP ${res.allocatedIp})`,
+        });
+      } else {
+        applyMutationReceipt(res.receipt, undefined, reqTenant);
+        const updatedTopo = await networkClient.getTopology(
+          {
+            tenantId: reqTenant,
+            vpcId: "",
+          },
+          { signal: controller.signal }
+        );
+        if (isStale()) return;
+        if (updatedTopo.topology) {
+          setTopologyState({ tenantId: reqTenant, topology: updatedTopo.topology });
+        }
+        await refreshAll();
+        if (isStale()) return;
+        setFeedback({
+          ok: true,
+          text: `Rewired NIC ${nicName} to ${targetSubnetId} (${res.allocatedIp})`,
+        });
       }
-      await refreshAll();
-      if (isStale()) return;
-      setFeedback({
-        ok: true,
-        text: `Rewired NIC ${nicName} to ${targetSubnetId} (${res.allocatedIp})`,
-      });
     } catch (err) {
       if (isStale()) return;
       setFeedback({

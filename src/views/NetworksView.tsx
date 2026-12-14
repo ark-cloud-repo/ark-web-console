@@ -1,6 +1,10 @@
-import { useEffect, useId, useState, type FormEvent } from "react";
+import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { Plus, Trash2, X } from "lucide-react";
-import { OperationAction, ResourceKind } from "@ark/proto/ark/v1/transaction_pb";
+import {
+  OperationAction,
+  ResourceKind,
+  TransactionMode,
+} from "@ark/proto/ark/v1/transaction_pb";
 import { networkClient } from "../api/client";
 import { PatchBayCanvas } from "../components/PatchBayCanvas";
 import { useClusterStore } from "../store/clusterStore";
@@ -21,7 +25,10 @@ export function NetworksView() {
   const refreshAll = useClusterStore((s) => s.refreshAll);
   const applyMutationReceipt = useClusterStore((s) => s.applyMutationReceipt);
 
-  const validateOperations = useTransactionStore((s) => s.validateOperations);
+  const txMode = useTransactionStore((s) => s.mode);
+  const addToDraft = useTransactionStore((s) => s.addToDraft);
+  const setCartOpen = useTransactionStore((s) => s.setCartOpen);
+  const validateSingleOperation = useTransactionStore((s) => s.validateSingleOperation);
   const commitTransaction = useTransactionStore((s) => s.commitTransaction);
   const validating = useTransactionStore((s) => s.validating);
   const committing = useTransactionStore((s) => s.committing);
@@ -43,9 +50,37 @@ export function NetworksView() {
   const vpcHeadingId = useId();
   const subnetHeadingId = useId();
   const drawerHeadingId = useId();
+  const mountedRef = useRef(true);
+  const validationSeqRef = useRef(0);
+  const submitSeqRef = useRef(0);
+  const actionSeqRef = useRef(0);
 
   useEffect(() => {
-    if (!selectedVpcId && vpcs.length > 0) {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      validationSeqRef.current += 1;
+      submitSeqRef.current += 1;
+      actionSeqRef.current += 1;
+    };
+  }, []);
+
+  useEffect(() => {
+    validationSeqRef.current += 1;
+    submitSeqRef.current += 1;
+    setValidationNote(null);
+  }, [createSubnetOpen, activeTenant]);
+
+  useEffect(() => {
+    actionSeqRef.current += 1;
+    setActionError(null);
+  }, [activeTenant]);
+
+  useEffect(() => {
+    if (
+      (!selectedVpcId || !vpcs.some((v) => v.id === selectedVpcId)) &&
+      vpcs.length > 0
+    ) {
       setSelectedVpcId(vpcs[0].id);
     }
   }, [vpcs, selectedVpcId]);
@@ -54,11 +89,11 @@ export function NetworksView() {
     ? subnets.filter((s) => s.vpcId === selectedVpcId)
     : subnets;
 
-  const buildSubnetOp = () =>
+  const buildSubnetOp = (tenantOverride?: string) =>
     buildTransactionOperation({
       action: OperationAction.CREATE,
       kind: ResourceKind.SUBNET,
-      tenantId: activeTenant,
+      tenantId: tenantOverride ?? activeTenant,
       targetName: subnetName.trim() || "draft-subnet",
       spec: {
         vpc_id: selectedVpcId || vpcs[0]?.id || "vpc-prod",
@@ -73,8 +108,16 @@ export function NetworksView() {
 
   const handleBlurValidate = async () => {
     if (!subnetName.trim() && !cidrBlock.trim()) return;
+    const requestTenant = activeTenant;
+    const reqSeq = ++validationSeqRef.current;
+    const isCurrent = () =>
+      mountedRef.current &&
+      useClusterStore.getState().activeTenant === requestTenant &&
+      validationSeqRef.current === reqSeq &&
+      useClusterStore.getState().createSubnetOpen;
     try {
-      const res = await validateOperations([buildSubnetOp()]);
+      const res = await validateSingleOperation([buildSubnetOp(requestTenant)]);
+      if (!isCurrent()) return;
       const failed = res.results.find((r) => !r.passed);
       if (res.valid && !failed) {
         setValidationNote({
@@ -88,6 +131,7 @@ export function NetworksView() {
         });
       }
     } catch (err) {
+      if (!isCurrent()) return;
       setValidationNote({
         ok: false,
         text: err instanceof Error ? err.message : "Validation failed",
@@ -106,14 +150,36 @@ export function NetworksView() {
       }
       return;
     }
+    const requestTenant = activeTenant;
+    const reqSeq = ++submitSeqRef.current;
+    validationSeqRef.current += 1;
+    const isCurrent = () =>
+      mountedRef.current &&
+      useClusterStore.getState().activeTenant === requestTenant &&
+      submitSeqRef.current === reqSeq &&
+      useClusterStore.getState().createSubnetOpen;
     try {
-      const res = await commitTransaction([buildSubnetOp()], `Create subnet ${subnetName.trim()}`);
-      applyMutationReceipt(res.receipt, res.activity);
+      const op = buildSubnetOp(requestTenant);
+      if (txMode === TransactionMode.STAGED) {
+        addToDraft(op, requestTenant);
+        setSubnetName("");
+        setValidationNote(null);
+        setCreateSubnetOpen(false);
+        setCartOpen(true);
+        return;
+      }
+      const res = await commitTransaction([op], `Create subnet ${subnetName.trim()}`, {
+        tenantId: requestTenant,
+      });
+      if (!isCurrent()) return;
+      applyMutationReceipt(res.receipt, res.activity, requestTenant);
       await refreshAll();
+      if (!isCurrent()) return;
       setSubnetName("");
       setValidationNote(null);
       setCreateSubnetOpen(false);
     } catch (err) {
+      if (!isCurrent()) return;
       setValidationNote({
         ok: false,
         text: err instanceof Error ? err.message : "Failed to create subnet",
@@ -123,14 +189,22 @@ export function NetworksView() {
 
   const handleDeleteSubnet = async (id: string) => {
     setActionError(null);
+    const requestTenant = activeTenant;
+    const reqSeq = ++actionSeqRef.current;
+    const isCurrent = () =>
+      mountedRef.current &&
+      useClusterStore.getState().activeTenant === requestTenant &&
+      actionSeqRef.current === reqSeq;
     try {
-      const res = await networkClient.deleteSubnet({ tenantId: activeTenant, id });
-      applyMutationReceipt(res.receipt);
+      const res = await networkClient.deleteSubnet({ tenantId: requestTenant, id });
+      if (!isCurrent()) return;
+      applyMutationReceipt(res.receipt, undefined, requestTenant);
       if (selectedResource?.kind === "subnet" && selectedResource.id === id) {
         setSelectedResource(null);
       }
       await refreshAll();
     } catch (err) {
+      if (!isCurrent()) return;
       setActionError(err instanceof Error ? err.message : "Failed to delete subnet");
     }
   };
@@ -372,6 +446,7 @@ export function NetworksView() {
 
       {createSubnetOpen ? (
         <div
+          data-testid="create-subnet-drawer"
           role="region"
           aria-labelledby={drawerHeadingId}
           className="fixed inset-y-[36px] right-0 z-30 flex w-[420px] flex-col border-l border-[#27272a] bg-[#18181b]"
@@ -496,7 +571,10 @@ export function NetworksView() {
                 <span>Enable Outgoing SNAT</span>
               </label>
 
-              <div className="min-h-[38px] rounded-[4px] border border-[#27272a] bg-[#09090b] px-3 py-2 text-[12px]">
+              <div
+                data-testid="subnet-validation-banner"
+                className="min-h-[38px] rounded-[4px] border border-[#27272a] bg-[#09090b] px-3 py-2 text-[12px]"
+              >
                 {validating ? (
                   <span className="mono-telemetry text-[#fbbf24]">Validating...</span>
                 ) : validationNote ? (
@@ -527,7 +605,11 @@ export function NetworksView() {
                 disabled={committing}
                 className="h-8 rounded-[4px] bg-[#8b5cf6] px-3.5 text-[12px] font-medium text-[#fafafa] hover:bg-[#a78bfa]"
               >
-                {committing ? "Committing..." : "Create Subnet"}
+                {txMode === TransactionMode.STAGED
+                  ? "Stage to Draft Cart"
+                  : committing
+                    ? "Committing..."
+                    : "Create Subnet"}
               </button>
             </div>
           </form>
