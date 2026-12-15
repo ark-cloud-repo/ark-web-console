@@ -51,6 +51,9 @@ interface Phase5MockState {
   failNextCommitMessage: string;
   failNextStagedRewire: boolean;
   forceUnauthorizedNextRpc: boolean;
+  delayNextConsoleTicketMs: number;
+  failNextConsoleTicket401: boolean;
+  consoleTicketValue: string;
   rpcAuthTokens: Array<{ url: string; token: string }>;
   planUpgradeCalls: Array<Record<string, unknown>>;
   startUpgradeCalls: Array<Record<string, unknown>>;
@@ -88,6 +91,9 @@ function createPhase5State(): Phase5MockState {
     failNextCommitMessage: "",
     failNextStagedRewire: false,
     forceUnauthorizedNextRpc: false,
+    delayNextConsoleTicketMs: 0,
+    failNextConsoleTicket401: false,
+    consoleTicketValue: "tkt-e2e-auth",
     rpcAuthTokens: [],
     planUpgradeCalls: [],
     startUpgradeCalls: [],
@@ -535,11 +541,31 @@ async function mountPhase5Mocks(browser: Browser, state: Phase5MockState) {
       return;
     }
     if (url.endsWith("WorkloadService/OpenConsoleTicket")) {
-      await ok({
-        ticket: "tkt-e2e-auth",
-        wsPath: "/ws/console?ticket=tkt-e2e-auth",
-        expiresAt: "2026-12-15T10:00:00Z",
-      });
+      const delayMs = state.delayNextConsoleTicketMs;
+      const fail401 = state.failNextConsoleTicket401;
+      const ticketVal = state.consoleTicketValue || "tkt-e2e-auth";
+      state.delayNextConsoleTicketMs = 0;
+      state.failNextConsoleTicket401 = false;
+      if (delayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
+      try {
+        if (fail401) {
+          await route.fulfill({
+            status: 401,
+            headers: CORS_HEADERS,
+            contentType: "application/json",
+            body: JSON.stringify({ code: "unauthenticated", message: "JWT expired" }),
+          });
+        } else {
+          await ok({
+            ticket: ticketVal,
+            wsPath: `/ws/console?ticket=${ticketVal}`,
+            expiresAt: "2026-12-15T10:00:00Z",
+          });
+        }
+      } catch {
+      }
       return;
     }
     if (url.endsWith("NetworkService/ListVpcs")) {
@@ -2125,7 +2151,7 @@ describe("Ark Phase 5 UX Console", () => {
     await expect(screen.getByLabel("Target Talos Version")).toHaveValue("v1.9.6");
   });
 
-  test("isolates Draft Cart and Patch-Bay streams across Sign Out, second user login, and 401 expiry", async ({
+  test("isolates Draft Cart, delayed Inspector console tickets, 401 expiry, and Patch-Bay streams across Sign Out and logins", async ({
     app,
     browser,
     screen,
@@ -2142,6 +2168,32 @@ describe("Ark Phase 5 UX Console", () => {
     await loginModal.getByRole("button", "Sign In").tap();
     await loginModal.waitFor({ state: "hidden" });
 
+    await browser.evaluate(() => {
+      const captured: string[] = [];
+      (window as unknown as { __arkCapturedWsUrls: string[] }).__arkCapturedWsUrls = captured;
+      class StubWebSocket {
+        readyState = 0;
+        onopen: ((ev: Event) => void) | null = null;
+        onmessage: ((ev: MessageEvent) => void) | null = null;
+        onerror: ((ev: Event) => void) | null = null;
+        onclose: ((ev: CloseEvent) => void) | null = null;
+        constructor(url: string) {
+          captured.push(url);
+          setTimeout(() => {
+            this.readyState = 1;
+            this.onopen?.(new Event("open"));
+          }, 10);
+        }
+        send() {}
+        close() {
+          this.readyState = 3;
+          this.onclose?.(new CloseEvent("close"));
+        }
+      }
+      (window as unknown as { WebSocket: unknown }).WebSocket = StubWebSocket;
+      return true;
+    });
+
     await screen.getByTestId("tx-mode-toggle").tap();
     await screen.getByRole("button", /^Storage/).tap();
     await screen.getByRole("button", "New Volume").tap();
@@ -2154,6 +2206,14 @@ describe("Ark Phase 5 UX Console", () => {
     await screen.getByTestId("networks-tab-patchbay").tap();
     await screen.getByTestId("topo-node-wl-api-01").waitFor();
 
+    await screen.getByRole("button", /^Workloads/).tap();
+    await screen.getByRole("cell", "vm-db-primary-01").tap();
+    const inspector = screen.getByRole("complementary", { name: "Resource Inspector" });
+    await expect(inspector).toContainText("vm-db-primary-01");
+    authState.delayNextConsoleTicketMs = 500;
+    authState.consoleTicketValue = "tkt-stale-admin";
+    await inspector.getByRole("button", "Open Console").tap();
+
     await screen.getByTestId("sign-out-btn").tap();
     await loginModal.waitFor();
 
@@ -2162,29 +2222,90 @@ describe("Ark Phase 5 UX Console", () => {
     await loginModal.getByRole("button", "Sign In").tap();
     await loginModal.waitFor({ state: "hidden" });
 
+    await new Promise((resolve) => setTimeout(resolve, 700));
+    await expect(screen.getByTestId("on-demand-console")).toHaveCount(0);
+    const wsUrlsAfterSecondLogin = await browser.evaluate(() => {
+      return (window as unknown as { __arkCapturedWsUrls?: string[] }).__arkCapturedWsUrls ?? [];
+    });
+    expect(wsUrlsAfterSecondLogin).toHaveLength(0);
+    await expect(screen.getByTestId("sign-out-btn")).toBeVisible();
+
     await expect(screen.getByTestId("draft-cart-trigger")).toContainText("Draft Cart (0)");
     await screen.getByTestId("draft-cart-trigger").tap();
     await expect(screen.getByTestId("draft-op-vol-private-01")).toHaveCount(0);
     await screen.getByRole("button", "Close Draft Cart").tap();
 
-    await screen.getByTestId("tx-mode-toggle").tap();
-    await screen.getByRole("button", /^Storage/).tap();
-    await screen.getByRole("button", "New Volume").tap();
-    await screen.getByLabel("Volume Name").fill("vol-before-401");
-    await screen.getByRole("button", "Stage to Draft Cart").tap();
-    await screen.getByTestId("draft-op-vol-before-401").waitFor();
-    await screen.getByRole("button", "Close Draft Cart").tap();
-
-    authState.forceUnauthorizedNextRpc = true;
-    await screen.getByLabel("Active Tenant").selectOption({ value: "staging-edge" });
+    await screen.getByRole("cell", "vm-db-primary-01").tap();
+    await expect(inspector).toContainText("vm-db-primary-01");
+    await browser.evaluate(() => {
+      const origFetch = window.fetch.bind(window);
+      let injected = false;
+      window.fetch = (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (!injected && url.includes("WorkloadService/OpenConsoleTicket")) {
+          injected = true;
+          window.fetch = origFetch;
+          return new Promise<Response>((resolve) => {
+            setTimeout(() => {
+              resolve(
+                new Response(
+                  JSON.stringify({ code: "unauthenticated", message: "stale JWT expired" }),
+                  {
+                    status: 401,
+                    headers: { "Content-Type": "application/json" },
+                  }
+                )
+              );
+            }, 500);
+          });
+        }
+        return origFetch(input, init);
+      };
+      return true;
+    });
+    await inspector.getByRole("button", "Open Console").tap();
+    await screen.getByTestId("sign-out-btn").tap();
     await loginModal.waitFor();
 
     await loginModal.getByLabel("Username").fill("third");
     await loginModal.getByLabel("Password").fill("pass-third");
     await loginModal.getByRole("button", "Sign In").tap();
     await loginModal.waitFor({ state: "hidden" });
+
+    await screen.getByTestId("tx-mode-toggle").tap();
+    await screen.getByRole("button", /^Storage/).tap();
+    await screen.getByRole("button", "New Volume").tap();
+    await screen.getByLabel("Volume Name").fill("vol-third-keep");
+    await screen.getByRole("button", "Stage to Draft Cart").tap();
+    await screen.getByTestId("draft-op-vol-third-keep").waitFor();
+    await screen.getByRole("button", "Close Draft Cart").tap();
+
+    await new Promise((resolve) => setTimeout(resolve, 700));
+    await expect(loginModal).toBeHidden();
+    await expect(screen.getByTestId("sign-out-btn")).toBeVisible();
+    const thirdTokenAfterStale401 = await browser.evaluate(() =>
+      window.localStorage.getItem("ark_auth_token")
+    );
+    expect(thirdTokenAfterStale401 ?? "").toContain("jwt-e2e-third-");
+    await expect(screen.getByTestId("draft-cart-trigger")).toContainText("Draft Cart (1)");
+    await screen.getByTestId("draft-cart-trigger").tap();
+    await expect(screen.getByTestId("draft-op-vol-third-keep")).toBeVisible();
+    await screen.getByRole("button", "Close Draft Cart").tap();
+
+    authState.forceUnauthorizedNextRpc = true;
+    await screen.getByLabel("Active Tenant").selectOption({ value: "staging-edge" });
+    await loginModal.waitFor();
+    const clearedTokenAfterCurrent401 = await browser.evaluate(() =>
+      window.localStorage.getItem("ark_auth_token")
+    );
+    expect(clearedTokenAfterCurrent401).toBeNull();
+
+    await loginModal.getByLabel("Username").fill("fourth");
+    await loginModal.getByLabel("Password").fill("pass-fourth");
+    await loginModal.getByRole("button", "Sign In").tap();
+    await loginModal.waitFor({ state: "hidden" });
     await expect(screen.getByTestId("draft-cart-trigger")).toContainText("Draft Cart (0)");
-    expect(authState.rpcAuthTokens.some((r) => r.token.includes("jwt-e2e-third-"))).toBe(true);
+    expect(authState.rpcAuthTokens.some((r) => r.token.includes("jwt-e2e-fourth-"))).toBe(true);
   });
 
   test("clears stale upgrade plan on failed replan and sends only fresh planDigest on recovery", async ({
@@ -2276,7 +2397,7 @@ describe("Ark Phase 5 UX Console", () => {
     expect(emptyWidths).toEqual({ subnets: "0%", nodes: "0%" });
   });
 
-  test("passes bearer token and deduplicates ticket query param on /ws/console WebSocket", async ({
+  test("opens /ws/console with single-use ticket only and no login token in URL", async ({
     app,
     browser,
     screen,
@@ -2333,6 +2454,7 @@ describe("Ark Phase 5 UX Console", () => {
     const parsed = new URL(wsUrls[0]);
     expect(parsed.pathname).toBe("/ws/console");
     expect(parsed.searchParams.getAll("ticket")).toEqual(["tkt-e2e-auth"]);
-    expect(parsed.searchParams.get("token")).toBe("jwt-e2e-admin-1");
+    expect(parsed.searchParams.get("token")).toBeNull();
+    expect(wsUrls[0].includes("jwt-e2e-admin")).toBe(false);
   });
 });

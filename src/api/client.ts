@@ -31,11 +31,61 @@ export const apiBaseUrl =
     ? window.location.origin
     : (rawBaseUrl ?? "http://localhost:8080");
 
-let unauthorizedHandler: (() => void) | null = null;
+let unauthorizedHandler: ((failedGeneration: number) => void) | null = null;
+let authSessionGeneration = 0;
+let sessionAbortController = new AbortController();
 
-export function registerUnauthorizedHandler(handler: () => void): void {
+export function registerUnauthorizedHandler(
+  handler: (failedGeneration: number) => void
+): void {
   unauthorizedHandler = handler;
 }
+
+export function getAuthSessionGeneration(): number {
+  return authSessionGeneration;
+}
+
+export function advanceAuthSession(): number {
+  authSessionGeneration += 1;
+  sessionAbortController.abort();
+  sessionAbortController = new AbortController();
+  return authSessionGeneration;
+}
+
+export function getSessionAbortSignal(): AbortSignal {
+  return sessionAbortController.signal;
+}
+
+function combineAbortSignals(
+  inputSignal?: AbortSignal | null,
+  sessionSignal?: AbortSignal
+): AbortSignal {
+  if (!inputSignal) {
+    return sessionSignal ?? sessionAbortController.signal;
+  }
+  if (!sessionSignal) {
+    return inputSignal;
+  }
+  if (typeof AbortSignal.any === "function") {
+    return AbortSignal.any([inputSignal, sessionSignal]);
+  }
+  const combined = new AbortController();
+  const onAbort = () => combined.abort();
+  if (inputSignal.aborted || sessionSignal.aborted) {
+    combined.abort();
+    return combined.signal;
+  }
+  inputSignal.addEventListener("abort", onAbort, { once: true });
+  sessionSignal.addEventListener("abort", onAbort, { once: true });
+  return combined.signal;
+}
+
+const sessionAwareFetch: typeof globalThis.fetch = (input, init) => {
+  const requestSignal =
+    init?.signal ?? (input instanceof Request ? input.signal : undefined);
+  const signal = combineAbortSignals(requestSignal, sessionAbortController.signal);
+  return globalThis.fetch(input, { ...init, signal });
+};
 
 export function getAuthToken(): string | null {
   try {
@@ -62,6 +112,7 @@ export function clearAuthToken(): void {
 }
 
 const authInterceptor: Interceptor = (next) => async (req) => {
+  const reqGen = authSessionGeneration;
   const token = getAuthToken();
   if (token) {
     req.header.set("Authorization", `Bearer ${token}`);
@@ -70,14 +121,14 @@ const authInterceptor: Interceptor = (next) => async (req) => {
     return await next(req);
   } catch (err) {
     if (
-      (err instanceof ConnectError && err.code === Code.Unauthenticated) ||
-      (typeof err === "object" &&
-        err !== null &&
-        "status" in err &&
-        (err as { status?: number }).status === 401)
+      reqGen === authSessionGeneration &&
+      ((err instanceof ConnectError && err.code === Code.Unauthenticated) ||
+        (typeof err === "object" &&
+          err !== null &&
+          "status" in err &&
+          (err as { status?: number }).status === 401))
     ) {
-      clearAuthToken();
-      unauthorizedHandler?.();
+      unauthorizedHandler?.(reqGen);
     }
     throw err;
   }
@@ -129,6 +180,7 @@ export async function loginWithPassword(
   if (!token) {
     throw new Error("Missing authentication token in response");
   }
+  advanceAuthSession();
   setAuthToken(token);
   const resolvedUser =
     typeof payload.actor === "string" && payload.actor
@@ -140,19 +192,23 @@ export async function loginWithPassword(
 }
 
 export async function checkAuthStatus(): Promise<AuthStatusResult> {
+  const reqGen = authSessionGeneration;
   const token = getAuthToken();
   const headers: Record<string, string> = {};
   if (token) {
     headers.Authorization = `Bearer ${token}`;
   }
   try {
-    const res = await fetch(`${apiBaseUrl}/api/v1/auth/me`, {
+    const res = await globalThis.fetch(`${apiBaseUrl}/api/v1/auth/me`, {
       method: "GET",
       headers,
+      signal: sessionAbortController.signal,
     });
+    if (reqGen !== authSessionGeneration) {
+      return { authenticated: Boolean(getAuthToken()), requiresAuth: false };
+    }
     if (res.status === 401) {
-      clearAuthToken();
-      unauthorizedHandler?.();
+      unauthorizedHandler?.(reqGen);
       return { authenticated: false, requiresAuth: true };
     }
     if (!res.ok) {
@@ -183,6 +239,7 @@ export async function checkAuthStatus(): Promise<AuthStatusResult> {
 
 export const transport = createConnectTransport({
   baseUrl: apiBaseUrl,
+  fetch: sessionAwareFetch,
   interceptors: [authInterceptor],
 });
 

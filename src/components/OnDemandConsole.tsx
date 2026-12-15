@@ -1,22 +1,16 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Terminal, X } from "lucide-react";
 import { ConsoleKind } from "@ark/proto/ark/v1/workload_pb";
-import { apiBaseUrl, getAuthToken } from "../api/client";
+import { apiBaseUrl } from "../api/client";
 import { useClusterStore } from "../store/clusterStore";
 
-function buildWebSocketUrl(
-  wsPath: string,
-  ticket: string,
-  authToken: string | null
-): string {
+function buildWebSocketUrl(wsPath: string, ticket: string): string {
   const base = apiBaseUrl.replace(/^http/i, "ws").replace(/\/$/, "");
   const normalizedPath = wsPath.startsWith("/") ? wsPath : `/${wsPath}`;
   const url = new URL(`${base}${normalizedPath}`);
+  url.searchParams.delete("token");
   if (ticket && !url.searchParams.has("ticket")) {
     url.searchParams.set("ticket", ticket);
-  }
-  if (authToken && !url.searchParams.has("token")) {
-    url.searchParams.set("token", authToken);
   }
   return url.toString();
 }
@@ -24,6 +18,9 @@ function buildWebSocketUrl(
 export function OnDemandConsole() {
   const session = useClusterStore((s) => s.consoleSession);
   const setConsoleSession = useClusterStore((s) => s.setConsoleSession);
+  const sessionEpoch = useClusterStore((s) => s.sessionEpoch);
+  const activeTenant = useClusterStore((s) => s.activeTenant);
+  const authRequired = useClusterStore((s) => s.authRequired);
 
   const [lines, setLines] = useState<string[]>([]);
   const [command, setCommand] = useState("");
@@ -34,8 +31,15 @@ export function OnDemandConsole() {
   const logEndRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    if (!session) return;
-    const url = buildWebSocketUrl(session.wsPath, session.ticket, getAuthToken());
+    if (
+      !session ||
+      authRequired ||
+      session.sessionEpoch !== sessionEpoch ||
+      session.tenantId !== activeTenant
+    ) {
+      return;
+    }
+    const url = buildWebSocketUrl(session.wsPath, session.ticket);
     setWsState("connecting");
     setLines([
       `[ark-console-proxy] opening ${
@@ -82,13 +86,20 @@ export function OnDemandConsole() {
       ws.close();
       wsRef.current = null;
     };
-  }, [session]);
+  }, [session, authRequired, sessionEpoch, activeTenant]);
 
   useEffect(() => {
     logEndRef.current?.scrollIntoView({ block: "end" });
   }, [lines]);
 
-  if (!session) return null;
+  if (
+    !session ||
+    authRequired ||
+    session.sessionEpoch !== sessionEpoch ||
+    session.tenantId !== activeTenant
+  ) {
+    return null;
+  }
 
   const handleSend = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();

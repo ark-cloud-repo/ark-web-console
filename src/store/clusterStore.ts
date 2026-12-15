@@ -14,7 +14,9 @@ import type { StoragePool, Volume, VolumeSnapshot } from "@ark/proto/ark/v1/stor
 import { type ConsoleKind, type Workload } from "@ark/proto/ark/v1/workload_pb";
 import {
   activityClient,
+  advanceAuthSession,
   clearAuthToken,
+  getAuthSessionGeneration,
   getAuthToken,
   networkClient,
   nodeClient,
@@ -40,6 +42,8 @@ export interface ConsoleSession {
   wsPath: string;
   ticket: string;
   containerName: string;
+  tenantId: string;
+  sessionEpoch: number;
 }
 
 export interface ClusterState {
@@ -76,7 +80,10 @@ export interface ClusterState {
   setActiveTenant: (tenant: string) => void;
   setActiveNav: (nav: ActiveNav) => void;
   setSelectedResource: (res: SelectedResource | null) => void;
-  setConsoleSession: (session: ConsoleSession | null) => void;
+  setConsoleSession: (
+    session: ConsoleSession | null,
+    options?: { requireSelectedWorkloadId?: string }
+  ) => void;
   setAuditModalOpen: (open: boolean) => void;
   setQuickJumperOpen: (open: boolean) => void;
   setUpgradeTargetNode: (nodeName: string | null) => void;
@@ -227,7 +234,27 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
 
   setActiveNav: (nav) => set({ activeNav: nav }),
   setSelectedResource: (res) => set({ selectedResource: res }),
-  setConsoleSession: (session) => set({ consoleSession: session }),
+  setConsoleSession: (session, options) =>
+    set((state) => {
+      if (session === null) {
+        return { consoleSession: null };
+      }
+      if (
+        state.authRequired ||
+        session.sessionEpoch !== state.sessionEpoch ||
+        session.tenantId !== state.activeTenant
+      ) {
+        return state;
+      }
+      if (
+        options?.requireSelectedWorkloadId &&
+        (state.selectedResource?.kind !== "workload" ||
+          state.selectedResource.id !== options.requireSelectedWorkloadId)
+      ) {
+        return state;
+      }
+      return { consoleSession: session };
+    }),
   setAuditModalOpen: (open) => set({ auditModalOpen: open }),
   setQuickJumperOpen: (open) => set({ quickJumperOpen: open }),
   setUpgradeTargetNode: (nodeName) => set({ upgradeTargetNode: nodeName }),
@@ -239,6 +266,7 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
   setAuthUser: (user) => set({ authUser: user }),
   setAuthTokenPresent: (present) => set({ authTokenPresent: present }),
   completeLogin: (username) => {
+    advanceAuthSession();
     beginSessionBoundary();
     set((state) =>
       sessionResetState(state, {
@@ -250,6 +278,7 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
   },
   signOut: () => {
     clearAuthToken();
+    advanceAuthSession();
     beginSessionBoundary();
     set((state) =>
       sessionResetState(state, {
@@ -504,8 +533,12 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
   },
 }));
 
-registerUnauthorizedHandler(() => {
+registerUnauthorizedHandler((failedGen) => {
+  if (failedGen !== getAuthSessionGeneration()) {
+    return;
+  }
   clearAuthToken();
+  advanceAuthSession();
   beginSessionBoundary();
   useClusterStore.setState((state) =>
     sessionResetState(state, {
