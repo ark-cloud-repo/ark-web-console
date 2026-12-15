@@ -21,6 +21,7 @@ export function App() {
   const selectedResource = useClusterStore((s) => s.selectedResource);
   const authChecked = useClusterStore((s) => s.authChecked);
   const authRequired = useClusterStore((s) => s.authRequired);
+  const sessionEpoch = useClusterStore((s) => s.sessionEpoch);
   const setAuthChecked = useClusterStore((s) => s.setAuthChecked);
   const setAuthRequired = useClusterStore((s) => s.setAuthRequired);
   const setAuthUser = useClusterStore((s) => s.setAuthUser);
@@ -56,7 +57,7 @@ export function App() {
     return () => {
       stopStreams();
     };
-  }, [activeTenant, authChecked, authRequired, refreshAll, startStreams]);
+  }, [activeTenant, authChecked, authRequired, sessionEpoch, refreshAll, startStreams]);
 
   const renderMainView = () => {
     if (activeNav === "workloads") return <WorkloadsView />;
@@ -70,17 +71,21 @@ export function App() {
   };
 
   return (
-    <>
-      <AppShell inspector={selectedResource ? <ResourceInspector /> : undefined}>
-        {renderMainView()}
-      </AppShell>
-      <AuditHistoryModal />
-      <DraftCartDrawer />
-      <SingleNodeUpgradeModal />
-      <QuickJumperModal />
-      <OnDemandConsole />
+    <div className="min-h-screen bg-[#09090b] text-[#fafafa]">
+      {authChecked && !authRequired && (
+        <div key={sessionEpoch} className="contents">
+          <AppShell inspector={selectedResource ? <ResourceInspector /> : undefined}>
+            {renderMainView()}
+          </AppShell>
+          <AuditHistoryModal />
+          <DraftCartDrawer />
+          <SingleNodeUpgradeModal />
+          <QuickJumperModal />
+          <OnDemandConsole />
+        </div>
+      )}
       <LoginModal />
-    </>
+    </div>
   );
 }
 

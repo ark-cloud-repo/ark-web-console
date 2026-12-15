@@ -50,6 +50,11 @@ interface Phase5MockState {
   simulateCherryPickUnimplemented: boolean;
   failNextCommitMessage: string;
   failNextStagedRewire: boolean;
+  forceUnauthorizedNextRpc: boolean;
+  rpcAuthTokens: Array<{ url: string; token: string }>;
+  planUpgradeCalls: Array<Record<string, unknown>>;
+  startUpgradeCalls: Array<Record<string, unknown>>;
+  delayWatchTopologyMsByTenant: Record<string, number>;
   nodes: Array<Record<string, unknown>>;
   rewired: boolean;
   restored: boolean;
@@ -82,6 +87,11 @@ function createPhase5State(): Phase5MockState {
     simulateCherryPickUnimplemented: false,
     failNextCommitMessage: "",
     failNextStagedRewire: false,
+    forceUnauthorizedNextRpc: false,
+    rpcAuthTokens: [],
+    planUpgradeCalls: [],
+    startUpgradeCalls: [],
+    delayWatchTopologyMsByTenant: {},
     rewired: false,
     restored: false,
     workloads: [
@@ -335,6 +345,18 @@ function createPhase5State(): Phase5MockState {
 
 async function mountPhase5Mocks(browser: Browser, state: Phase5MockState) {
   let authed = !state.requireAuth;
+  let tokenSeq = 0;
+  let currentToken: string | null = null;
+  let currentActor = "admin";
+  const extractBearer = (headers: Readonly<Record<string, string>> | undefined) => {
+    const auth = headers?.["authorization"] ?? headers?.["Authorization"] ?? "";
+    return auth.startsWith("Bearer ") ? auth.slice(7) : "";
+  };
+  const hasValidToken = (headers: Readonly<Record<string, string>> | undefined) => {
+    if (!state.requireAuth) return true;
+    const bearer = extractBearer(headers);
+    return authed && Boolean(currentToken) && bearer === currentToken;
+  };
   await browser.route(/^http:\/\/localhost:8080\/api\/v1\//, async (route) => {
     if (route.request.method === "OPTIONS") {
       await route.fulfill({ status: 204, headers: CORS_HEADERS });
@@ -342,16 +364,28 @@ async function mountPhase5Mocks(browser: Browser, state: Phase5MockState) {
     }
     const url = route.request.url;
     if (url.endsWith("/api/v1/auth/login")) {
+      let username = "admin";
+      if (route.request.postData) {
+        try {
+          const parsed = JSON.parse(route.request.postData) as Record<string, unknown>;
+          if (typeof parsed.username === "string" && parsed.username.trim()) {
+            username = parsed.username.trim();
+          }
+        } catch {
+        }
+      }
+      currentActor = username;
+      currentToken = `jwt-e2e-${username}-${++tokenSeq}`;
       authed = true;
       await route.fulfill({
         status: 200,
         headers: CORS_HEADERS,
         contentType: "application/json",
-        body: JSON.stringify({ token: "jwt-e2e-admin", actor: "admin" }),
+        body: JSON.stringify({ token: currentToken, actor: currentActor }),
       });
       return;
     }
-    if (state.requireAuth && !authed) {
+    if (!hasValidToken(route.request.headers)) {
       await route.fulfill({
         status: 401,
         headers: CORS_HEADERS,
@@ -366,7 +400,7 @@ async function mountPhase5Mocks(browser: Browser, state: Phase5MockState) {
       contentType: "application/json",
       body: JSON.stringify({
         authenticated: true,
-        actor: state.requireAuth ? "admin" : "operator@ark.local",
+        actor: state.requireAuth ? currentActor : "operator@ark.local",
       }),
     });
   });
@@ -377,7 +411,19 @@ async function mountPhase5Mocks(browser: Browser, state: Phase5MockState) {
       return;
     }
     const url = route.request.url;
-    if (state.requireAuth && !authed) {
+    if (state.forceUnauthorizedNextRpc) {
+      state.forceUnauthorizedNextRpc = false;
+      currentToken = null;
+      authed = false;
+      await route.fulfill({
+        status: 401,
+        headers: CORS_HEADERS,
+        contentType: "application/json",
+        body: JSON.stringify({ code: "unauthenticated", message: "JWT expired" }),
+      });
+      return;
+    }
+    if (!hasValidToken(route.request.headers)) {
       state.preLoginRpcUrls.push(url);
       await route.fulfill({
         status: 401,
@@ -386,6 +432,10 @@ async function mountPhase5Mocks(browser: Browser, state: Phase5MockState) {
         body: JSON.stringify({ code: "unauthenticated", message: "JWT required" }),
       });
       return;
+    }
+    const reqBearer = extractBearer(route.request.headers);
+    if (reqBearer) {
+      state.rpcAuthTokens.push({ url, token: reqBearer });
     }
     let body: Record<string, unknown> = {};
     const parseBody = () => {
@@ -523,6 +573,62 @@ async function mountPhase5Mocks(browser: Browser, state: Phase5MockState) {
       await ok({ nodes: state.nodes, singleNodeCluster: true });
       return;
     }
+    if (url.endsWith("NodeService/PlanNodeUpgrade")) {
+      state.planUpgradeCalls.push(body);
+      const targetVer = String(body.targetTalosVersion ?? "v1.9.6");
+      if (targetVer === "bad" || !targetVer.startsWith("v")) {
+        await route.fulfill({
+          status: 400,
+          headers: CORS_HEADERS,
+          contentType: "application/json",
+          body: JSON.stringify({ code: "invalid_argument", message: `Unsupported Talos version ${targetVer}` }),
+        });
+        return;
+      }
+      const digest = targetVer === "v1.9.7" ? "digest-v197" : `digest-${targetVer.replace(/[^a-z0-9]/gi, "")}`;
+      await ok({
+        plan: {
+          nodeName: String(body.name ?? "ark-node-01"),
+          currentTalosVersion: "v1.9.5",
+          targetTalosVersion: targetVer,
+          currentSlot: "A",
+          targetSlot: "B",
+          mode: 2,
+          requiresShutdownConfirmation: true,
+          impactedVmNames: state.workloads.map((w) => String(w.name)),
+          impactedPodCount: 0,
+          steps: [],
+          planDigest: digest,
+        },
+      });
+      return;
+    }
+    if (url.endsWith("NodeService/StartNodeUpgrade")) {
+      state.startUpgradeCalls.push(body);
+      await ok({ upgradeId: "upg-e2e-001", phase: 10 });
+      return;
+    }
+    if (url.endsWith("NodeService/WatchNodeUpgrade")) {
+      const payload = Buffer.concat([
+        encodeConnectFrame({
+          event: {
+            nodeName: "ark-node-01",
+            phase: 10,
+            activeStep: 1,
+            message: "Upgrade completed",
+            bootloaderRolledBack: false,
+          },
+        }),
+        encodeConnectEndFrame(),
+      ]);
+      await route.fulfill({
+        status: 200,
+        headers: CORS_HEADERS,
+        contentType: "application/connect+json",
+        body: payload,
+      });
+      return;
+    }
     if (url.endsWith("ActivityService/ListActivities")) {
       const delayMs = state.delayRefreshMsByTenant[reqTenant] ?? 0;
       if (delayMs > 0) {
@@ -559,12 +665,16 @@ async function mountPhase5Mocks(browser: Browser, state: Phase5MockState) {
       return;
     }
     if (url.endsWith("NetworkService/WatchTopology")) {
-      const delayMs = state.delayGetTopologyMsByTenant[reqTenant] ?? 0;
+      const delayMs =
+        state.delayWatchTopologyMsByTenant[reqTenant] ??
+        state.delayGetTopologyMsByTenant[reqTenant] ??
+        0;
       if (delayMs > 0) {
         await new Promise((resolve) => setTimeout(resolve, delayMs));
       }
+      const topo = currentTopology(reqTenant);
       const payload = Buffer.concat([
-        encodeConnectFrame({ topology: currentTopology(reqTenant) }),
+        encodeConnectFrame({ topology: topo }),
         encodeConnectEndFrame(),
       ]);
       await route.fulfill({
@@ -1822,9 +1932,12 @@ describe("Ark Phase 5 UX Console", () => {
   });
 
   test("validates workload name regex, prefers non-join subnet, switches VM vs Pod image defaults, and omits empty node_name", async ({
+    app,
+    browser,
     screen,
   }) => {
-    state.subnets.unshift({
+    const localState = createPhase5State();
+    localState.subnets.unshift({
       id: "join",
       tenantId: "prod-core",
       vpcId: "vpc-prod",
@@ -1838,6 +1951,8 @@ describe("Ark Phase 5 UX Console", () => {
       totalIps: 65533,
       synced: true,
     });
+    await mountPhase5Mocks(browser, localState);
+    await app.open("/");
 
     await screen.getByRole("button", "New Workload").tap();
     const drawer = screen.getByTestId("create-workload-drawer");
@@ -1849,6 +1964,16 @@ describe("Ark Phase 5 UX Console", () => {
     );
     await expect(drawer.getByLabel("vCPU Cores")).toHaveValue("2");
     await expect(drawer.getByLabel("RAM GiB")).toHaveValue("2");
+
+    await drawer.getByLabel("Workload Name").fill("Bad-Name-");
+    const badNameValid = await browser.evaluate(() => {
+      const el = document.querySelector('input[aria-label="Workload Name"]') as HTMLInputElement | null;
+      return el ? el.checkValidity() : null;
+    });
+    expect(badNameValid).toBe(false);
+    await drawer.getByLabel("Static IP").fill("10.20.1.91");
+    await drawer.getByRole("button", "Commit & Deploy").tap();
+    expect(localState.lastCommitPayload).toBeNull();
 
     await drawer.getByRole("button", "Container (Pod)").tap();
     await expect(drawer.getByLabel("Image Reference")).toHaveValue("nginx:1.27-alpine");
@@ -1863,7 +1988,7 @@ describe("Ark Phase 5 UX Console", () => {
 
     await expect(screen.getByRole("cell", "vm-qa-01")).toBeVisible();
     const committedSpec = (
-      (state.lastCommitPayload?.operations as Array<Record<string, unknown>>)?.[0]
+      (localState.lastCommitPayload?.operations as Array<Record<string, unknown>>)?.[0]
         ?.spec as Record<string, unknown>
     ) ?? {};
     expect("node_name" in committedSpec).toBe(false);
@@ -1990,5 +2115,156 @@ describe("Ark Phase 5 UX Console", () => {
 
     await screen.getByRole("button", "Upgrade Node").first().tap();
     await expect(screen.getByLabel("Target Talos Version")).toHaveValue("v1.9.6");
+  });
+
+  test("isolates Draft Cart and Patch-Bay streams across Sign Out, second user login, and 401 expiry", async ({
+    app,
+    browser,
+    screen,
+  }) => {
+    const authState = createPhase5State();
+    authState.requireAuth = true;
+    await mountPhase5Mocks(browser, authState);
+    await app.open("/");
+
+    const loginModal = screen.getByTestId("login-modal");
+    await loginModal.waitFor();
+    await loginModal.getByLabel("Username").fill("admin");
+    await loginModal.getByLabel("Password").fill("pass-admin");
+    await loginModal.getByRole("button", "Sign In").tap();
+    await loginModal.waitFor({ state: "hidden" });
+
+    await screen.getByTestId("tx-mode-toggle").tap();
+    await screen.getByRole("button", /^Storage/).tap();
+    await screen.getByRole("button", "New Volume").tap();
+    await screen.getByLabel("Volume Name").fill("vol-private-01");
+    await screen.getByRole("button", "Stage to Draft Cart").tap();
+    await screen.getByTestId("draft-op-vol-private-01").waitFor();
+    await screen.getByRole("button", "Close Draft Cart").tap();
+
+    await screen.getByRole("button", /^Networks/).tap();
+    await screen.getByTestId("networks-tab-patchbay").tap();
+    await screen.getByTestId("topo-node-wl-api-01").waitFor();
+
+    await screen.getByTestId("sign-out-btn").tap();
+    await loginModal.waitFor();
+
+    await loginModal.getByLabel("Username").fill("second");
+    await loginModal.getByLabel("Password").fill("pass-second");
+    await loginModal.getByRole("button", "Sign In").tap();
+    await loginModal.waitFor({ state: "hidden" });
+
+    await expect(screen.getByTestId("draft-cart-trigger")).toContainText("Draft Cart (0)");
+    await screen.getByTestId("draft-cart-trigger").tap();
+    await expect(screen.getByTestId("draft-op-vol-private-01")).toHaveCount(0);
+    await screen.getByRole("button", "Close Draft Cart").tap();
+
+    await screen.getByTestId("tx-mode-toggle").tap();
+    await screen.getByRole("button", /^Storage/).tap();
+    await screen.getByRole("button", "New Volume").tap();
+    await screen.getByLabel("Volume Name").fill("vol-before-401");
+    await screen.getByRole("button", "Stage to Draft Cart").tap();
+    await screen.getByTestId("draft-op-vol-before-401").waitFor();
+    await screen.getByRole("button", "Close Draft Cart").tap();
+
+    authState.forceUnauthorizedNextRpc = true;
+    await screen.getByLabel("Active Tenant").selectOption({ value: "staging-edge" });
+    await loginModal.waitFor();
+
+    await loginModal.getByLabel("Username").fill("third");
+    await loginModal.getByLabel("Password").fill("pass-third");
+    await loginModal.getByRole("button", "Sign In").tap();
+    await loginModal.waitFor({ state: "hidden" });
+    await expect(screen.getByTestId("draft-cart-trigger")).toContainText("Draft Cart (0)");
+    expect(authState.rpcAuthTokens.some((r) => r.token.includes("jwt-e2e-third-"))).toBe(true);
+  });
+
+  test("clears stale upgrade plan on failed replan and sends only fresh planDigest on recovery", async ({
+    app,
+    browser,
+    screen,
+  }) => {
+    const upgState = createPhase5State();
+    await mountPhase5Mocks(browser, upgState);
+    await app.open("/");
+
+    await screen.getByRole("button", /^Nodes/).tap();
+    await screen.getByRole("button", "Upgrade Node").first().tap();
+    const versionInput = screen.getByLabel("Target Talos Version");
+    await expect(versionInput).toHaveValue("v1.9.6");
+    await expect(screen.getByText("digest-v196")).toBeVisible();
+
+    await versionInput.fill("bad");
+    await expect(screen.getByText(/Unsupported Talos version bad/)).toBeVisible();
+    await expect(screen.getByText("digest-v196")).toHaveCount(0);
+    const startBtn = screen.getByRole("button", "Confirm & Start Upgrade");
+    await expect(startBtn).toBeDisabled();
+    expect(upgState.startUpgradeCalls).toHaveLength(0);
+
+    await versionInput.fill("v1.9.7");
+    await expect(screen.getByText("digest-v197")).toBeVisible();
+    await screen.getByLabel(/I confirm all running VMs may be gracefully shut down/).check();
+    await expect(startBtn).toBeEnabled();
+    await startBtn.tap();
+
+    await expect(upgState.startUpgradeCalls).toHaveLength(1);
+    expect(upgState.startUpgradeCalls[0]?.targetTalosVersion).toBe("v1.9.7");
+    expect(upgState.startUpgradeCalls[0]?.planDigest).toBe("digest-v197");
+  });
+
+  test("renders WorkloadsView Active Subnets and Nodes Online numerator/denominator and bar widths", async ({
+    app,
+    browser,
+    screen,
+  }) => {
+    const partialState = createPhase5State();
+    partialState.subnets[1].synced = false;
+    partialState.nodes.push({
+      name: "ark-node-02",
+      internalIp: "192.168.10.12",
+      roles: [2, 3],
+      talosVersion: "v1.9.5",
+      kubernetesVersion: "v1.32.3",
+      kubevirtVersion: "v1.4.0",
+      activeSlot: "A",
+      ready: false,
+      cpuCores: 64,
+      cpuUsagePercent: 0,
+      memoryTotalMib: "131072",
+      memoryUsedMib: "0",
+      runningWorkloadCount: 0,
+    });
+    await mountPhase5Mocks(browser, partialState);
+    await app.open("/");
+
+    await expect(screen.getByText("1 / 2 Synced")).toBeVisible();
+    await expect(screen.getByText("1 / 2 Ready")).toBeVisible();
+    const partialWidths = await browser.evaluate(() => ({
+      subnets:
+        (document.querySelector('[data-testid="active-subnets-bar"]') as HTMLElement | null)?.style
+          .width ?? "",
+      nodes:
+        (document.querySelector('[data-testid="nodes-online-bar"]') as HTMLElement | null)?.style
+          .width ?? "",
+    }));
+    expect(partialWidths).toEqual({ subnets: "50%", nodes: "50%" });
+
+    const emptyState = createPhase5State();
+    emptyState.subnets = [];
+    emptyState.nodes = [];
+    await mountPhase5Mocks(browser, emptyState);
+    await app.open("/");
+
+    await expect(screen.getByText("0 / 0 Synced")).toBeVisible();
+    await expect(screen.getByText("0 / 0 Ready")).toBeVisible();
+    const emptyWidths = await browser.evaluate(() => ({
+      subnets:
+        (document.querySelector('[data-testid="active-subnets-bar"]') as HTMLElement | null)?.style
+          .width ?? "",
+      nodes:
+        (document.querySelector('[data-testid="nodes-online-bar"]') as HTMLElement | null)?.style
+          .width ?? "",
+    }));
+    expect(emptyWidths).toEqual({ subnets: "0%", nodes: "0%" });
   });
 });

@@ -160,6 +160,9 @@ function traceVerdictMeta(verdict: TraceVerdict): { label: string; color: string
 
 export function PatchBayCanvas() {
   const activeTenant = useClusterStore((s) => s.activeTenant);
+  const authChecked = useClusterStore((s) => s.authChecked);
+  const authRequired = useClusterStore((s) => s.authRequired);
+  const sessionEpoch = useClusterStore((s) => s.sessionEpoch);
   const workloads = useClusterStore((s) => s.workloads);
   const subnets = useClusterStore((s) => s.subnets);
   const refreshAll = useClusterStore((s) => s.refreshAll);
@@ -243,11 +246,21 @@ export function PatchBayCanvas() {
       setFeedback(null);
     }
 
+    if (!authChecked || authRequired) {
+      return;
+    }
+
     const controller = new AbortController();
-    const isCurrent = () =>
-      !controller.signal.aborted &&
-      tenantEpochRef.current === epoch &&
-      activeTenantRef.current === reqTenant;
+    const isCurrent = () => {
+      const storeState = useClusterStore.getState();
+      return (
+        !controller.signal.aborted &&
+        tenantEpochRef.current === epoch &&
+        activeTenantRef.current === reqTenant &&
+        !storeState.authRequired &&
+        storeState.sessionEpoch === sessionEpoch
+      );
+    };
 
     const loadInitial = async () => {
       try {
@@ -294,7 +307,7 @@ export function PatchBayCanvas() {
       rewireAbortRef.current?.abort();
       traceAbortRef.current?.abort();
     };
-  }, [activeTenant]);
+  }, [activeTenant, authChecked, authRequired, sessionEpoch]);
 
   useEffect(() => {
     if (tenantWorkloads.length > 0) {

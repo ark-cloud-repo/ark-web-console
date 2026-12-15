@@ -390,10 +390,11 @@ export function WorkloadsView() {
             Active Subnets
           </div>
           <div className="mono-telemetry mt-1 text-[13px] font-semibold text-[#38bdf8]">
-            {subnets.length} Kube-OVN
+            {subnets.filter((s) => s.synced).length} / {subnets.length} Synced
           </div>
           <div className="mt-2 h-1 w-full rounded-[4px] bg-[#09090b]">
             <div
+              data-testid="active-subnets-bar"
               className="h-full rounded-[4px] bg-[#38bdf8]"
               style={{
                 width: `${
@@ -415,6 +416,7 @@ export function WorkloadsView() {
           </div>
           <div className="mt-2 h-1 w-full rounded-[4px] bg-[#09090b]">
             <div
+              data-testid="nodes-online-bar"
               className="h-full rounded-[4px] bg-[#38bdf8]"
               style={{
                 width: `${
