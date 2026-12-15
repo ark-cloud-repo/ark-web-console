@@ -90,6 +90,7 @@ export interface LoginResult {
 
 export interface AuthStatusResult {
   authenticated: boolean;
+  requiresAuth: boolean;
   username?: string;
 }
 
@@ -130,7 +131,11 @@ export async function loginWithPassword(
   }
   setAuthToken(token);
   const resolvedUser =
-    typeof payload.username === "string" ? payload.username : username;
+    typeof payload.actor === "string" && payload.actor
+      ? payload.actor
+      : typeof payload.username === "string" && payload.username
+        ? payload.username
+        : username;
   return { token, username: resolvedUser };
 }
 
@@ -140,26 +145,39 @@ export async function checkAuthStatus(): Promise<AuthStatusResult> {
   if (token) {
     headers.Authorization = `Bearer ${token}`;
   }
-  const res = await fetch(`${apiBaseUrl}/api/v1/auth/me`, {
-    method: "GET",
-    headers,
-  });
-  if (res.status === 401) {
-    clearAuthToken();
-    unauthorizedHandler?.();
-    return { authenticated: false };
-  }
-  if (!res.ok) {
-    return { authenticated: false };
-  }
   try {
-    const data = (await res.json()) as Record<string, unknown>;
-    return {
-      authenticated: true,
-      username: typeof data.username === "string" ? data.username : undefined,
-    };
+    const res = await fetch(`${apiBaseUrl}/api/v1/auth/me`, {
+      method: "GET",
+      headers,
+    });
+    if (res.status === 401) {
+      clearAuthToken();
+      unauthorizedHandler?.();
+      return { authenticated: false, requiresAuth: true };
+    }
+    if (!res.ok) {
+      return { authenticated: false, requiresAuth: false };
+    }
+    try {
+      const data = (await res.json()) as Record<string, unknown>;
+      const authenticated =
+        typeof data.authenticated === "boolean" ? data.authenticated : true;
+      const resolvedUser =
+        typeof data.actor === "string" && data.actor
+          ? data.actor
+          : typeof data.username === "string" && data.username
+            ? data.username
+            : undefined;
+      return {
+        authenticated,
+        requiresAuth: false,
+        username: authenticated ? resolvedUser : undefined,
+      };
+    } catch {
+      return { authenticated: true, requiresAuth: false };
+    }
   } catch {
-    return { authenticated: true };
+    return { authenticated: false, requiresAuth: false };
   }
 }
 

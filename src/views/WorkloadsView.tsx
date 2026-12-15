@@ -393,7 +393,16 @@ export function WorkloadsView() {
             {subnets.length} Kube-OVN
           </div>
           <div className="mt-2 h-1 w-full rounded-[4px] bg-[#09090b]">
-            <div className="h-full w-3/4 rounded-[4px] bg-[#38bdf8]" />
+            <div
+              className="h-full rounded-[4px] bg-[#38bdf8]"
+              style={{
+                width: `${
+                  subnets.length > 0
+                    ? Math.round((subnets.filter((s) => s.synced).length / subnets.length) * 100)
+                    : 0
+                }%`,
+              }}
+            />
           </div>
         </div>
 
@@ -405,7 +414,16 @@ export function WorkloadsView() {
             {nodes.filter((n) => n.ready).length} / {nodes.length} Ready
           </div>
           <div className="mt-2 h-1 w-full rounded-[4px] bg-[#09090b]">
-            <div className="h-full w-full rounded-[4px] bg-[#38bdf8]" />
+            <div
+              className="h-full rounded-[4px] bg-[#38bdf8]"
+              style={{
+                width: `${
+                  nodes.length > 0
+                    ? Math.round((nodes.filter((n) => n.ready).length / nodes.length) * 100)
+                    : 0
+                }%`,
+              }}
+            />
           </div>
         </div>
       </div>

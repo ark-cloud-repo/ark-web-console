@@ -1,4 +1,5 @@
 import { useEffect } from "react";
+import { checkAuthStatus, getAuthToken } from "./api/client";
 import { AuditHistoryModal } from "./components/AuditHistoryModal";
 import { DraftCartDrawer } from "./components/DraftCartDrawer";
 import { LoginModal } from "./components/LoginModal";
@@ -18,16 +19,44 @@ export function App() {
   const activeTenant = useClusterStore((s) => s.activeTenant);
   const activeNav = useClusterStore((s) => s.activeNav);
   const selectedResource = useClusterStore((s) => s.selectedResource);
+  const authChecked = useClusterStore((s) => s.authChecked);
+  const authRequired = useClusterStore((s) => s.authRequired);
+  const setAuthChecked = useClusterStore((s) => s.setAuthChecked);
+  const setAuthRequired = useClusterStore((s) => s.setAuthRequired);
+  const setAuthUser = useClusterStore((s) => s.setAuthUser);
+  const setAuthTokenPresent = useClusterStore((s) => s.setAuthTokenPresent);
   const refreshAll = useClusterStore((s) => s.refreshAll);
   const startStreams = useClusterStore((s) => s.startStreams);
 
   useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      const status = await checkAuthStatus();
+      if (cancelled) return;
+      if (status.requiresAuth) {
+        setAuthRequired(true);
+        setAuthUser(null);
+        setAuthTokenPresent(false);
+      } else {
+        setAuthRequired(false);
+        setAuthUser(status.username ?? null);
+        setAuthTokenPresent(Boolean(getAuthToken()));
+      }
+      setAuthChecked(true);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [setAuthChecked, setAuthRequired, setAuthTokenPresent, setAuthUser]);
+
+  useEffect(() => {
+    if (!authChecked || authRequired) return;
     void refreshAll();
     const stopStreams = startStreams();
     return () => {
       stopStreams();
     };
-  }, [activeTenant, refreshAll, startStreams]);
+  }, [activeTenant, authChecked, authRequired, refreshAll, startStreams]);
 
   const renderMainView = () => {
     if (activeNav === "workloads") return <WorkloadsView />;

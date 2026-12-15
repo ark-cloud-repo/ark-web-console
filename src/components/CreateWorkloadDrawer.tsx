@@ -12,6 +12,18 @@ import {
 } from "../store/transactionStore";
 import { setServerFieldError, syncFieldAria } from "../utils/formA11y";
 
+const DEFAULT_VM_IMAGE = "quay.io/kubevirt/cirros-container-disk-demo:latest";
+const DEFAULT_POD_IMAGE = "nginx:1.27-alpine";
+const SYSTEM_SUBNET_NAMES = new Set(["join", "ovn-default"]);
+
+function pickDefaultSubnetId(subnets: { id: string; name: string }[]): string {
+  const tenantSubnet = subnets.find((s) => !SYSTEM_SUBNET_NAMES.has(s.name));
+  if (tenantSubnet) return tenantSubnet.id;
+  const ovnDefault = subnets.find((s) => s.name === "ovn-default");
+  if (ovnDefault) return ovnDefault.id;
+  return subnets[0]?.id ?? "";
+}
+
 export function CreateWorkloadDrawer() {
   const open = useClusterStore((s) => s.createWorkloadOpen);
   const setOpen = useClusterStore((s) => s.setCreateWorkloadOpen);
@@ -35,9 +47,9 @@ export function CreateWorkloadDrawer() {
   const [subnetId, setSubnetId] = useState("");
   const [staticIp, setStaticIp] = useState("");
   const [targetNode, setTargetNode] = useState("");
-  const [vcpu, setVcpu] = useState("4");
-  const [ramGib, setRamGib] = useState("8");
-  const [imageRef, setImageRef] = useState("registry.ark.internal/ubuntu-24.04:lts");
+  const [vcpu, setVcpu] = useState("2");
+  const [ramGib, setRamGib] = useState("2");
+  const [imageRef, setImageRef] = useState(DEFAULT_VM_IMAGE);
 
   const [validationStatus, setValidationStatus] = useState<{
     state: "idle" | "passed" | "failed";
@@ -71,12 +83,9 @@ export function CreateWorkloadDrawer() {
       (!subnetId || !subnets.some((s) => s.id === subnetId)) &&
       subnets.length > 0
     ) {
-      setSubnetId(subnets[0].id);
+      setSubnetId(pickDefaultSubnetId(subnets));
     }
-    if (!targetNode && nodes.length > 0) {
-      setTargetNode(nodes[0].name);
-    }
-  }, [open, subnets, nodes, subnetId, targetNode]);
+  }, [open, subnets, subnetId]);
 
   useEffect(() => {
     validationSeqRef.current += 1;
@@ -94,6 +103,7 @@ export function CreateWorkloadDrawer() {
     const selectedSubnet = subnets.find((s) => s.id === subnetId);
     const vcpuNum = Number.parseInt(vcpu, 10) || 1;
     const memoryMib = (Number.parseInt(ramGib, 10) || 1) * 1024;
+    const trimmedNode = targetNode.trim();
     return buildTransactionOperation({
       action: OperationAction.CREATE,
       kind,
@@ -102,7 +112,7 @@ export function CreateWorkloadDrawer() {
       spec: {
         name: name.trim(),
         kind: kind === ResourceKind.VIRTUAL_MACHINE ? "vm" : "pod",
-        node_name: targetNode,
+        ...(trimmedNode ? { node_name: trimmedNode } : {}),
         vcpu: vcpuNum,
         memory_mib: memoryMib,
         image_ref: imageRef.trim(),
@@ -272,7 +282,12 @@ export function CreateWorkloadDrawer() {
             <div className="grid grid-cols-2 gap-2">
               <button
                 type="button"
-                onClick={() => setKind(ResourceKind.VIRTUAL_MACHINE)}
+                onClick={() => {
+                  setKind(ResourceKind.VIRTUAL_MACHINE);
+                  if (!imageRef.trim() || imageRef === DEFAULT_POD_IMAGE) {
+                    setImageRef(DEFAULT_VM_IMAGE);
+                  }
+                }}
                 className={`rounded-[4px] border px-3 py-1.5 text-[12px] font-medium ${
                   kind === ResourceKind.VIRTUAL_MACHINE
                     ? "border-[#8b5cf6] bg-[#8b5cf6]/15 text-[#fafafa]"
@@ -283,7 +298,12 @@ export function CreateWorkloadDrawer() {
               </button>
               <button
                 type="button"
-                onClick={() => setKind(ResourceKind.POD)}
+                onClick={() => {
+                  setKind(ResourceKind.POD);
+                  if (!imageRef.trim() || imageRef === DEFAULT_VM_IMAGE) {
+                    setImageRef(DEFAULT_POD_IMAGE);
+                  }
+                }}
                 className={`rounded-[4px] border px-3 py-1.5 text-[12px] font-medium ${
                   kind === ResourceKind.POD
                     ? "border-[#8b5cf6] bg-[#8b5cf6]/15 text-[#fafafa]"
@@ -311,7 +331,7 @@ export function CreateWorkloadDrawer() {
               aria-label="Workload Name"
               aria-invalid="false"
               data-error="wl-name-error"
-              pattern="^[a-z0-9]([a-z0-9-]*[a-z0-9])?$"
+              pattern="^[a-z0-9]([a-z0-9\-]*[a-z0-9])?$"
               placeholder="vm-api-03"
               value={name}
               onChange={(e) => {

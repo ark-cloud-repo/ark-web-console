@@ -38,6 +38,8 @@ interface Phase5MockState {
   delayNextCommitMs: number;
   delayNextValidateMs: number;
   failNextValidateMessage: string;
+  requireAuth: boolean;
+  preLoginRpcUrls: string[];
   delayCompileMsByPrompt: Record<string, number>;
   compileCalls: string[];
   delayGetTopologyMsByTenant: Record<string, number>;
@@ -68,6 +70,8 @@ function createPhase5State(): Phase5MockState {
     delayNextCommitMs: 0,
     delayNextValidateMs: 0,
     failNextValidateMessage: "",
+    requireAuth: false,
+    preLoginRpcUrls: [],
     delayCompileMsByPrompt: {},
     compileCalls: [],
     delayGetTopologyMsByTenant: {},
@@ -330,12 +334,40 @@ function createPhase5State(): Phase5MockState {
 }
 
 async function mountPhase5Mocks(browser: Browser, state: Phase5MockState) {
+  let authed = !state.requireAuth;
   await browser.route(/^http:\/\/localhost:8080\/api\/v1\//, async (route) => {
+    if (route.request.method === "OPTIONS") {
+      await route.fulfill({ status: 204, headers: CORS_HEADERS });
+      return;
+    }
+    const url = route.request.url;
+    if (url.endsWith("/api/v1/auth/login")) {
+      authed = true;
+      await route.fulfill({
+        status: 200,
+        headers: CORS_HEADERS,
+        contentType: "application/json",
+        body: JSON.stringify({ token: "jwt-e2e-admin", actor: "admin" }),
+      });
+      return;
+    }
+    if (state.requireAuth && !authed) {
+      await route.fulfill({
+        status: 401,
+        headers: CORS_HEADERS,
+        contentType: "application/json",
+        body: JSON.stringify({ error: "authentication required" }),
+      });
+      return;
+    }
     await route.fulfill({
       status: 200,
       headers: CORS_HEADERS,
       contentType: "application/json",
-      body: JSON.stringify({ authenticated: true, username: "operator@ark.local" }),
+      body: JSON.stringify({
+        authenticated: true,
+        actor: state.requireAuth ? "admin" : "operator@ark.local",
+      }),
     });
   });
 
@@ -345,6 +377,16 @@ async function mountPhase5Mocks(browser: Browser, state: Phase5MockState) {
       return;
     }
     const url = route.request.url;
+    if (state.requireAuth && !authed) {
+      state.preLoginRpcUrls.push(url);
+      await route.fulfill({
+        status: 401,
+        headers: CORS_HEADERS,
+        contentType: "application/json",
+        body: JSON.stringify({ code: "unauthenticated", message: "JWT required" }),
+      });
+      return;
+    }
     let body: Record<string, unknown> = {};
     const parseBody = () => {
       if (route.request.postData) {
@@ -655,6 +697,20 @@ async function mountPhase5Mocks(browser: Browser, state: Phase5MockState) {
         workload: wl,
         allocatedIp,
         receipt: { revision: { id: "rev-003", committedAt: "2026-12-05T09:10:00Z" } },
+      });
+      return;
+    }
+
+    if (url.endsWith("ActivityService/SimulateRollback")) {
+      const targetAct = state.activities.find((a) => a.id === body.activityId) ?? state.activities[0];
+      await ok({
+        impact: {
+          targetRevisionId: String(targetAct?.revisionId ?? "rev-002"),
+          teardownEffects: ["Delete VirtualMachine vm-db-primary-01"],
+          restoreEffects: [],
+          safeDryRunPassed: true,
+          blockerReason: "",
+        },
       });
       return;
     }
@@ -1763,5 +1819,176 @@ describe("Ark Phase 5 UX Console", () => {
     await expect(screen.getByTestId("create-volume-drawer")).toBeVisible();
     await expect(screen.getByLabel("Volume Name")).toHaveValue("vol-nav-new");
     await expect(screen.getByTestId("sync-status-pill")).not.toContainText("rev-005");
+  });
+
+  test("validates workload name regex, prefers non-join subnet, switches VM vs Pod image defaults, and omits empty node_name", async ({
+    screen,
+  }) => {
+    state.subnets.unshift({
+      id: "join",
+      tenantId: "prod-core",
+      vpcId: "vpc-prod",
+      name: "join",
+      cidrBlock: "100.64.0.0/16",
+      gatewayIp: "100.64.0.1",
+      vlanId: 0,
+      mtu: 1400,
+      natOutgoing: false,
+      allocatedIps: 2,
+      totalIps: 65533,
+      synced: true,
+    });
+
+    await screen.getByRole("button", "New Workload").tap();
+    const drawer = screen.getByTestId("create-workload-drawer");
+    await drawer.waitFor();
+
+    await expect(drawer.getByLabel("Target Subnet")).toHaveValue("sub-prod");
+    await expect(drawer.getByLabel("Image Reference")).toHaveValue(
+      "quay.io/kubevirt/cirros-container-disk-demo:latest"
+    );
+    await expect(drawer.getByLabel("vCPU Cores")).toHaveValue("2");
+    await expect(drawer.getByLabel("RAM GiB")).toHaveValue("2");
+
+    await drawer.getByRole("button", "Container (Pod)").tap();
+    await expect(drawer.getByLabel("Image Reference")).toHaveValue("nginx:1.27-alpine");
+    await drawer.getByRole("button", "Virtual Machine (KVM)").tap();
+    await expect(drawer.getByLabel("Image Reference")).toHaveValue(
+      "quay.io/kubevirt/cirros-container-disk-demo:latest"
+    );
+
+    await drawer.getByLabel("Workload Name").fill("vm-qa-01");
+    await drawer.getByLabel("Static IP").fill("10.20.1.91");
+    await drawer.getByRole("button", "Commit & Deploy").tap();
+
+    await expect(screen.getByRole("cell", "vm-qa-01")).toBeVisible();
+    const committedSpec = (
+      (state.lastCommitPayload?.operations as Array<Record<string, unknown>>)?.[0]
+        ?.spec as Record<string, unknown>
+    ) ?? {};
+    expect("node_name" in committedSpec).toBe(false);
+  });
+
+  test("gates initial RPCs behind auth check when 401 and supports Sign Out re-login", async ({
+    app,
+    browser,
+    screen,
+  }) => {
+    const authState = createPhase5State();
+    authState.requireAuth = true;
+    await mountPhase5Mocks(browser, authState);
+    await app.open("/");
+
+    const loginModal = screen.getByTestId("login-modal");
+    await loginModal.waitFor();
+    expect(authState.preLoginRpcUrls).toHaveLength(0);
+
+    await loginModal.getByLabel("Username").fill("admin");
+    await loginModal.getByLabel("Password").fill("lab-secret-123");
+    await loginModal.getByRole("button", "Sign In").tap();
+
+    await loginModal.waitFor({ state: "hidden" });
+    await expect(screen.getByRole("cell", "vm-db-primary-01")).toBeVisible();
+    await expect(screen.getByTestId("sign-out-btn")).toBeVisible();
+
+    await screen.getByTestId("sign-out-btn").tap();
+    await loginModal.waitFor();
+    await expect(screen.getByRole("cell", "vm-db-primary-01")).toHaveCount(0);
+  });
+
+  test("shortens 40-char SHA on AuditHistoryModal rollback button and supports STAGED volume creation", async ({
+    app,
+    browser,
+    screen,
+  }) => {
+    const longShaState = createPhase5State();
+    longShaState.activities[0].revisionId = "8a173977b39821242b621c102e963d48543d5148";
+    await mountPhase5Mocks(browser, longShaState);
+    await app.open("/");
+
+    await screen.getByRole("button", "Audit History").tap();
+    const dialog = screen.getByRole("dialog");
+    await dialog.waitFor();
+    await dialog.getByRole("button", "Simulate Rollback").tap();
+    const rollbackBtn = dialog.getByRole("button", { name: /Rollback Before #8a17397/ });
+    await expect(rollbackBtn).toBeVisible();
+    await expect(rollbackBtn).not.toContainText("8a173977b3982124");
+    await dialog.getByRole("button", "Close Audit History").tap();
+
+    await screen.getByTestId("tx-mode-toggle").tap();
+    await screen.getByRole("button", /^Storage/).tap();
+    await screen.getByRole("button", "New Volume").tap();
+    await screen.getByLabel("Volume Name").fill("vol-staged-01");
+    await expect(screen.getByRole("button", "Stage to Draft Cart")).toBeVisible();
+    await screen.getByRole("button", "Stage to Draft Cart").tap();
+
+    await screen.getByTestId("draft-cart-drawer").waitFor();
+    await expect(screen.getByTestId("draft-op-vol-staged-01")).toBeVisible();
+  });
+
+  test("renders Patch-Bay empty placeholders, system CNI safeguards, Nodes row inspector click, and smart Talos upgrade version", async ({
+    screen,
+  }) => {
+    await screen.getByLabel("Active Tenant").selectOption({ value: "default" });
+    await screen.getByRole("button", /^Networks/).tap();
+    await screen.getByTestId("networks-tab-patchbay").tap();
+    await expect(screen.getByTestId("patchbay-rewire-workload")).toBeDisabled();
+    await expect(screen.getByTestId("patchbay-rewire-workload")).toContainText("No workloads");
+
+    await screen.getByTestId("networks-tab-tables").tap();
+    state.vpcs.push({
+      id: "ovn-cluster",
+      tenantId: "default",
+      name: "ovn-cluster",
+      cidrBlock: "",
+      routerName: "",
+      vni: 0,
+      mtu: 0,
+      synced: true,
+    });
+    state.subnets.push(
+      {
+        id: "join",
+        tenantId: "default",
+        vpcId: "ovn-cluster",
+        name: "join",
+        cidrBlock: "100.64.0.0/16",
+        gatewayIp: "100.64.0.1",
+        vlanId: 0,
+        mtu: 1400,
+        natOutgoing: false,
+        allocatedIps: 2,
+        totalIps: 65533,
+        synced: true,
+      },
+      {
+        id: "ovn-default",
+        tenantId: "default",
+        vpcId: "ovn-cluster",
+        name: "ovn-default",
+        cidrBlock: "10.244.0.0/16",
+        gatewayIp: "10.244.0.1",
+        vlanId: 0,
+        mtu: 1400,
+        natOutgoing: true,
+        allocatedIps: 8,
+        totalIps: 65533,
+        synced: true,
+      }
+    );
+    await screen.getByLabel("Active Tenant").selectOption({ value: "prod-core" });
+    await screen.getByLabel("Active Tenant").selectOption({ value: "default" });
+    await expect(screen.getByRole("cell", "ovn-cluster")).toBeVisible();
+    await expect(screen.getByRole("button", "Delete subnet join")).toBeDisabled();
+    await expect(screen.getByRole("button", "Delete subnet ovn-default")).toBeDisabled();
+
+    await screen.getByRole("button", /^Nodes/).tap();
+    await screen.getByRole("cell", "192.168.10.11").tap();
+    await expect(screen.getByRole("complementary", { name: "Resource Inspector" })).toContainText(
+      "ark-node-01"
+    );
+
+    await screen.getByRole("button", "Upgrade Node").first().tap();
+    await expect(screen.getByLabel("Target Talos Version")).toHaveValue("v1.9.6");
   });
 });

@@ -14,6 +14,8 @@ import {
 } from "../store/transactionStore";
 import { syncFieldAria } from "../utils/formA11y";
 
+const SYSTEM_SUBNET_NAMES = new Set(["join", "ovn-default"]);
+
 export function NetworksView() {
   const activeTenant = useClusterStore((s) => s.activeTenant);
   const vpcs = useClusterStore((s) => s.vpcs);
@@ -188,6 +190,10 @@ export function NetworksView() {
   };
 
   const handleDeleteSubnet = async (id: string) => {
+    const targetSubnet = subnets.find((s) => s.id === id);
+    if (targetSubnet && SYSTEM_SUBNET_NAMES.has(targetSubnet.name)) {
+      return;
+    }
     setActionError(null);
     const requestTenant = activeTenant;
     const reqSeq = ++actionSeqRef.current;
@@ -325,10 +331,10 @@ export function NetworksView() {
                     }`}
                   >
                     <td className="font-medium text-[#fafafa]">{vpc.name}</td>
-                    <td className="mono-telemetry text-[#fafafa]">{vpc.cidrBlock}</td>
-                    <td className="mono-telemetry text-[#a1a1aa]">{vpc.routerName}</td>
-                    <td className="mono-telemetry text-[#a78bfa]">{vpc.vni}</td>
-                    <td className="mono-telemetry text-[#a1a1aa]">{vpc.mtu}</td>
+                    <td className="mono-telemetry text-[#fafafa]">{vpc.cidrBlock || "—"}</td>
+                    <td className="mono-telemetry text-[#a1a1aa]">{vpc.routerName || "—"}</td>
+                    <td className="mono-telemetry text-[#a78bfa]">{vpc.vni > 0 ? vpc.vni : "—"}</td>
+                    <td className="mono-telemetry text-[#a1a1aa]">{vpc.mtu > 0 ? vpc.mtu : "—"}</td>
                     <td>
                       <span
                         className="inline-flex items-center gap-1.5 text-[11px]"
@@ -389,6 +395,7 @@ export function NetworksView() {
               visibleSubnets.map((sub) => {
                 const selected =
                   selectedResource?.kind === "subnet" && selectedResource.id === sub.id;
+                const isSystemSubnet = SYSTEM_SUBNET_NAMES.has(sub.name);
                 return (
                   <tr
                     key={sub.id}
@@ -424,12 +431,18 @@ export function NetworksView() {
                     <td>
                       <button
                         type="button"
+                        disabled={isSystemSubnet}
+                        title={
+                          isSystemSubnet
+                            ? "System Kube-OVN subnet cannot be deleted"
+                            : `Delete subnet ${sub.name}`
+                        }
                         aria-label={`Delete subnet ${sub.name}`}
                         onClick={(e) => {
                           e.stopPropagation();
                           void handleDeleteSubnet(sub.id);
                         }}
-                        className="rounded-[4px] border border-[#27272a] bg-[#09090b] p-1 text-[#a1a1aa] hover:border-[#f43f5e]/50 hover:text-[#f43f5e]"
+                        className="rounded-[4px] border border-[#27272a] bg-[#09090b] p-1 text-[#a1a1aa] hover:border-[#f43f5e]/50 hover:text-[#f43f5e] disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:border-[#27272a] disabled:hover:text-[#a1a1aa]"
                       >
                         <Trash2 className="h-3 w-3" />
                       </button>

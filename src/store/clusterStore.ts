@@ -13,6 +13,8 @@ import type { StoragePool, Volume, VolumeSnapshot } from "@ark/proto/ark/v1/stor
 import { type ConsoleKind, type Workload } from "@ark/proto/ark/v1/workload_pb";
 import {
   activityClient,
+  clearAuthToken,
+  getAuthToken,
   networkClient,
   nodeClient,
   pluginClient,
@@ -65,7 +67,10 @@ export interface ClusterState {
   createWorkloadOpen: boolean;
   createSubnetOpen: boolean;
   createVolumeOpen: boolean;
+  authChecked: boolean;
   authRequired: boolean;
+  authUser: string | null;
+  authTokenPresent: boolean;
   setActiveTenant: (tenant: string) => void;
   setActiveNav: (nav: ActiveNav) => void;
   setSelectedResource: (res: SelectedResource | null) => void;
@@ -76,7 +81,11 @@ export interface ClusterState {
   setCreateWorkloadOpen: (open: boolean) => void;
   setCreateSubnetOpen: (open: boolean) => void;
   setCreateVolumeOpen: (open: boolean) => void;
+  setAuthChecked: (checked: boolean) => void;
   setAuthRequired: (required: boolean) => void;
+  setAuthUser: (user: string | null) => void;
+  setAuthTokenPresent: (present: boolean) => void;
+  signOut: () => void;
   addSnapshot: (snapshot: VolumeSnapshot) => void;
   applyMutationReceipt: (receipt?: MutationReceipt, activity?: ActivityEvent, expectedTenant?: string) => void;
   refreshAll: () => Promise<void>;
@@ -146,7 +155,10 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
   createWorkloadOpen: false,
   createSubnetOpen: false,
   createVolumeOpen: false,
+  authChecked: false,
   authRequired: false,
+  authUser: null,
+  authTokenPresent: Boolean(getAuthToken()),
 
   setActiveTenant: (tenant) => {
     refreshSeq += 1;
@@ -160,10 +172,12 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
       latestRevision: "000000",
       selectedResource: null,
       consoleSession: null,
-      loading: true,
+      loading: !get().authRequired,
       lastError: null,
     });
-    void get().refreshAll();
+    if (!get().authRequired) {
+      void get().refreshAll();
+    }
   },
 
   setActiveNav: (nav) => set({ activeNav: nav }),
@@ -175,7 +189,28 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
   setCreateWorkloadOpen: (open) => set({ createWorkloadOpen: open }),
   setCreateSubnetOpen: (open) => set({ createSubnetOpen: open }),
   setCreateVolumeOpen: (open) => set({ createVolumeOpen: open }),
+  setAuthChecked: (checked) => set({ authChecked: checked }),
   setAuthRequired: (required) => set({ authRequired: required }),
+  setAuthUser: (user) => set({ authUser: user }),
+  setAuthTokenPresent: (present) => set({ authTokenPresent: present }),
+  signOut: () => {
+    clearAuthToken();
+    refreshSeq += 1;
+    set({
+      authRequired: true,
+      authUser: null,
+      authTokenPresent: false,
+      workloads: [],
+      vpcs: [],
+      subnets: [],
+      volumes: [],
+      activities: [],
+      selectedResource: null,
+      consoleSession: null,
+      loading: false,
+      lastError: null,
+    });
+  },
 
   addSnapshot: (snapshot) =>
     set((state) => ({
@@ -385,5 +420,9 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
 }));
 
 registerUnauthorizedHandler(() => {
-  useClusterStore.getState().setAuthRequired(true);
+  useClusterStore.setState({
+    authRequired: true,
+    authUser: null,
+    authTokenPresent: false,
+  });
 });
