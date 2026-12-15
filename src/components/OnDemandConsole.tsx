@@ -1,14 +1,24 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Terminal, X } from "lucide-react";
 import { ConsoleKind } from "@ark/proto/ark/v1/workload_pb";
-import { apiBaseUrl } from "../api/client";
+import { apiBaseUrl, getAuthToken } from "../api/client";
 import { useClusterStore } from "../store/clusterStore";
 
-function buildWebSocketUrl(wsPath: string, ticket: string): string {
+function buildWebSocketUrl(
+  wsPath: string,
+  ticket: string,
+  authToken: string | null
+): string {
   const base = apiBaseUrl.replace(/^http/i, "ws").replace(/\/$/, "");
   const normalizedPath = wsPath.startsWith("/") ? wsPath : `/${wsPath}`;
-  const sep = normalizedPath.includes("?") ? "&" : "?";
-  return `${base}${normalizedPath}${sep}ticket=${encodeURIComponent(ticket)}`;
+  const url = new URL(`${base}${normalizedPath}`);
+  if (ticket && !url.searchParams.has("ticket")) {
+    url.searchParams.set("ticket", ticket);
+  }
+  if (authToken && !url.searchParams.has("token")) {
+    url.searchParams.set("token", authToken);
+  }
+  return url.toString();
 }
 
 export function OnDemandConsole() {
@@ -25,7 +35,7 @@ export function OnDemandConsole() {
 
   useEffect(() => {
     if (!session) return;
-    const url = buildWebSocketUrl(session.wsPath, session.ticket);
+    const url = buildWebSocketUrl(session.wsPath, session.ticket, getAuthToken());
     setWsState("connecting");
     setLines([
       `[ark-console-proxy] opening ${

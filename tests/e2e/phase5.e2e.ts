@@ -534,6 +534,14 @@ async function mountPhase5Mocks(browser: Browser, state: Phase5MockState) {
       });
       return;
     }
+    if (url.endsWith("WorkloadService/OpenConsoleTicket")) {
+      await ok({
+        ticket: "tkt-e2e-auth",
+        wsPath: "/ws/console?ticket=tkt-e2e-auth",
+        expiresAt: "2026-12-15T10:00:00Z",
+      });
+      return;
+    }
     if (url.endsWith("NetworkService/ListVpcs")) {
       const reqTenant = String(body.tenantId || "prod-core");
       await ok({
@@ -2266,5 +2274,65 @@ describe("Ark Phase 5 UX Console", () => {
           .width ?? "",
     }));
     expect(emptyWidths).toEqual({ subnets: "0%", nodes: "0%" });
+  });
+
+  test("passes bearer token and deduplicates ticket query param on /ws/console WebSocket", async ({
+    app,
+    browser,
+    screen,
+  }) => {
+    const authState = createPhase5State();
+    authState.requireAuth = true;
+    await mountPhase5Mocks(browser, authState);
+    await app.open("/");
+
+    const loginModal = screen.getByTestId("login-modal");
+    await loginModal.waitFor();
+    await loginModal.getByLabel("Username").fill("admin");
+    await loginModal.getByLabel("Password").fill("pass-admin");
+    await loginModal.getByRole("button", "Sign In").tap();
+    await loginModal.waitFor({ state: "hidden" });
+
+    await browser.evaluate(() => {
+      const captured: string[] = [];
+      (window as unknown as { __arkCapturedWsUrls: string[] }).__arkCapturedWsUrls = captured;
+      class StubWebSocket {
+        readyState = 0;
+        onopen: ((ev: Event) => void) | null = null;
+        onmessage: ((ev: MessageEvent) => void) | null = null;
+        onerror: ((ev: Event) => void) | null = null;
+        onclose: ((ev: CloseEvent) => void) | null = null;
+        constructor(url: string) {
+          captured.push(url);
+          setTimeout(() => {
+            this.readyState = 1;
+            this.onopen?.(new Event("open"));
+            this.onmessage?.(new MessageEvent("message", { data: "Ark Cloud OS (ttyS0)\n" }));
+          }, 10);
+        }
+        send() {}
+        close() {
+          this.readyState = 3;
+          this.onclose?.(new CloseEvent("close"));
+        }
+      }
+      (window as unknown as { WebSocket: unknown }).WebSocket = StubWebSocket;
+      return true;
+    });
+
+    await screen.getByRole("button", "Open console for vm-db-primary-01").tap();
+    const consolePanel = screen.getByTestId("on-demand-console");
+    await consolePanel.waitFor();
+    await expect(consolePanel).toContainText("connected");
+    await expect(consolePanel).toContainText("Ark Cloud OS (ttyS0)");
+
+    const wsUrls = await browser.evaluate(() => {
+      return (window as unknown as { __arkCapturedWsUrls?: string[] }).__arkCapturedWsUrls ?? [];
+    });
+    expect(wsUrls).toHaveLength(1);
+    const parsed = new URL(wsUrls[0]);
+    expect(parsed.pathname).toBe("/ws/console");
+    expect(parsed.searchParams.getAll("ticket")).toEqual(["tkt-e2e-auth"]);
+    expect(parsed.searchParams.get("token")).toBe("jwt-e2e-admin-1");
   });
 });
