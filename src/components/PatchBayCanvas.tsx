@@ -160,6 +160,9 @@ function traceVerdictMeta(verdict: TraceVerdict): { label: string; color: string
 
 export function PatchBayCanvas() {
   const activeTenant = useClusterStore((s) => s.activeTenant);
+  const authChecked = useClusterStore((s) => s.authChecked);
+  const authRequired = useClusterStore((s) => s.authRequired);
+  const sessionEpoch = useClusterStore((s) => s.sessionEpoch);
   const workloads = useClusterStore((s) => s.workloads);
   const subnets = useClusterStore((s) => s.subnets);
   const refreshAll = useClusterStore((s) => s.refreshAll);
@@ -243,11 +246,21 @@ export function PatchBayCanvas() {
       setFeedback(null);
     }
 
+    if (!authChecked || authRequired) {
+      return;
+    }
+
     const controller = new AbortController();
-    const isCurrent = () =>
-      !controller.signal.aborted &&
-      tenantEpochRef.current === epoch &&
-      activeTenantRef.current === reqTenant;
+    const isCurrent = () => {
+      const storeState = useClusterStore.getState();
+      return (
+        !controller.signal.aborted &&
+        tenantEpochRef.current === epoch &&
+        activeTenantRef.current === reqTenant &&
+        !storeState.authRequired &&
+        storeState.sessionEpoch === sessionEpoch
+      );
+    };
 
     const loadInitial = async () => {
       try {
@@ -294,7 +307,7 @@ export function PatchBayCanvas() {
       rewireAbortRef.current?.abort();
       traceAbortRef.current?.abort();
     };
-  }, [activeTenant]);
+  }, [activeTenant, authChecked, authRequired, sessionEpoch]);
 
   useEffect(() => {
     if (tenantWorkloads.length > 0) {
@@ -676,41 +689,56 @@ export function PatchBayCanvas() {
             <select
               aria-label="Workload to rewire"
               data-testid="patchbay-rewire-workload"
+              disabled={tenantWorkloads.length === 0}
               value={rewireWlId}
               onChange={(e) => setRewireWlId(e.target.value)}
-              className="mono-telemetry h-7 rounded-[4px] border border-[#27272a] bg-[#09090b] px-2 text-[11px] text-[#fafafa]"
+              className="mono-telemetry h-7 rounded-[4px] border border-[#27272a] bg-[#09090b] px-2 text-[11px] text-[#fafafa] disabled:opacity-50"
             >
-              {tenantWorkloads.map((w) => (
-                <option key={w.id} value={w.id}>
-                  {w.name}
-                </option>
-              ))}
+              {tenantWorkloads.length === 0 ? (
+                <option value="">No workloads</option>
+              ) : (
+                tenantWorkloads.map((w) => (
+                  <option key={w.id} value={w.id}>
+                    {w.name}
+                  </option>
+                ))
+              )}
             </select>
             <select
               aria-label="NIC to rewire"
               data-testid="patchbay-rewire-nic"
+              disabled={selectedWorkloadNICs.length === 0}
               value={rewireNicName}
               onChange={(e) => setRewireNicName(e.target.value)}
-              className="mono-telemetry h-7 rounded-[4px] border border-[#27272a] bg-[#09090b] px-2 text-[11px] text-[#fafafa]"
+              className="mono-telemetry h-7 rounded-[4px] border border-[#27272a] bg-[#09090b] px-2 text-[11px] text-[#fafafa] disabled:opacity-50"
             >
-              {selectedWorkloadNICs.map((nic) => (
-                <option key={nic.nicName} value={nic.nicName}>
-                  {nic.nicName}
-                </option>
-              ))}
+              {selectedWorkloadNICs.length === 0 ? (
+                <option value="">No NICs</option>
+              ) : (
+                selectedWorkloadNICs.map((nic) => (
+                  <option key={nic.nicName} value={nic.nicName}>
+                    {nic.nicName}
+                  </option>
+                ))
+              )}
             </select>
             <select
               aria-label="Target subnet for rewire"
               data-testid="patchbay-rewire-subnet"
+              disabled={tenantSubnets.length === 0}
               value={rewireSubnetId}
               onChange={(e) => setRewireSubnetId(e.target.value)}
-              className="mono-telemetry h-7 rounded-[4px] border border-[#27272a] bg-[#09090b] px-2 text-[11px] text-[#fafafa]"
+              className="mono-telemetry h-7 rounded-[4px] border border-[#27272a] bg-[#09090b] px-2 text-[11px] text-[#fafafa] disabled:opacity-50"
             >
-              {tenantSubnets.map((s) => (
-                <option key={s.id} value={s.id}>
-                  {s.name} ({s.cidrBlock})
-                </option>
-              ))}
+              {tenantSubnets.length === 0 ? (
+                <option value="">No subnets</option>
+              ) : (
+                tenantSubnets.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.name} ({s.cidrBlock})
+                  </option>
+                ))
+              )}
             </select>
             <button
               type="button"
@@ -779,15 +807,20 @@ export function PatchBayCanvas() {
             </label>
             <select
               id="trace-src"
+              disabled={tenantWorkloads.length === 0}
               value={traceSrcId}
               onChange={(e) => setTraceSrcId(e.target.value)}
-              className="mono-telemetry h-8 w-full rounded-[4px] border border-[#27272a] bg-[#09090b] px-2 text-[12px] text-[#fafafa]"
+              className="mono-telemetry h-8 w-full rounded-[4px] border border-[#27272a] bg-[#09090b] px-2 text-[12px] text-[#fafafa] disabled:opacity-50"
             >
-              {tenantWorkloads.map((w) => (
-                <option key={w.id} value={w.id}>
-                  {w.name}
-                </option>
-              ))}
+              {tenantWorkloads.length === 0 ? (
+                <option value="">No workloads</option>
+              ) : (
+                tenantWorkloads.map((w) => (
+                  <option key={w.id} value={w.id}>
+                    {w.name}
+                  </option>
+                ))
+              )}
             </select>
           </div>
           <div>
@@ -799,15 +832,20 @@ export function PatchBayCanvas() {
             </label>
             <select
               id="trace-dst"
+              disabled={tenantWorkloads.length === 0}
               value={traceDstId}
               onChange={(e) => setTraceDstId(e.target.value)}
-              className="mono-telemetry h-8 w-full rounded-[4px] border border-[#27272a] bg-[#09090b] px-2 text-[12px] text-[#fafafa]"
+              className="mono-telemetry h-8 w-full rounded-[4px] border border-[#27272a] bg-[#09090b] px-2 text-[12px] text-[#fafafa] disabled:opacity-50"
             >
-              {tenantWorkloads.map((w) => (
-                <option key={w.id} value={w.id}>
-                  {w.name}
-                </option>
-              ))}
+              {tenantWorkloads.length === 0 ? (
+                <option value="">No workloads</option>
+              ) : (
+                tenantWorkloads.map((w) => (
+                  <option key={w.id} value={w.id}>
+                    {w.name}
+                  </option>
+                ))
+              )}
             </select>
           </div>
         </div>

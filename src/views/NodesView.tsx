@@ -128,13 +128,14 @@ export function NodesView() {
                     <td className="mono-telemetry text-[#38bdf8]">
                       Slot {node.activeSlot || "A"}
                     </td>
-                    <td onClick={(e) => e.stopPropagation()}>
-                      <div className="flex items-center gap-2 py-1">
+                    <td>
+                      <div className="flex flex-wrap items-center gap-1 py-0.5">
                         {TOGGLEABLE_ROLES.map((role) => {
                           const checked = node.roles.includes(role);
                           return (
                             <label
                               key={role}
+                              onClick={(e) => e.stopPropagation()}
                               className="mono-telemetry inline-flex cursor-pointer items-center gap-1 rounded-[4px] border border-[#27272a] bg-[#09090b] px-1.5 py-0.5 text-[10px] text-[#fafafa]"
                             >
                               <input
@@ -189,7 +190,7 @@ export function NodesView() {
                           e.stopPropagation();
                           setUpgradeTargetNode(node.name);
                         }}
-                        className="inline-flex items-center gap-1 rounded-[4px] border border-[#8b5cf6]/50 bg-[#8b5cf6]/15 px-2 py-0.5 text-[11px] font-medium text-[#a78bfa] hover:bg-[#8b5cf6] hover:text-[#fafafa]"
+                        className="inline-flex items-center gap-1 whitespace-nowrap rounded-[4px] border border-[#8b5cf6]/50 bg-[#8b5cf6]/15 px-2 py-0.5 text-[11px] font-medium text-[#a78bfa] hover:bg-[#8b5cf6] hover:text-[#fafafa]"
                       >
                         <ArrowUpCircle className="h-3 w-3" />
                         <span>Upgrade Node</span>

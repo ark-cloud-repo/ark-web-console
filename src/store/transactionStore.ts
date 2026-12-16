@@ -66,6 +66,7 @@ export interface TransactionState extends TenantCartState {
   setActiveTenant: (tenantId: string) => void;
   setMode: (mode: TransactionMode) => void;
   setCartOpen: (open: boolean) => void;
+  resetSession: () => void;
   setDraftComment: (comment: string, tenantId?: string) => void;
   addToDraft: (op: TransactionOperation, tenantId?: string) => boolean;
   removeFromDraft: (operationId: string, tenantId?: string) => void;
@@ -99,6 +100,7 @@ export interface TransactionState extends TenantCartState {
 
 const cartValidationSeqByTenant: Record<string, number> = {};
 let draftEntrySeq = 0;
+let txSessionEpoch = 0;
 
 function nextDraftLocalId(): string {
   draftEntrySeq += 1;
@@ -233,6 +235,20 @@ export const useTransactionStore = createStore<TransactionState>((set, get) => {
 
     setMode: (mode) => set({ mode }),
     setCartOpen: (open) => set({ cartOpen: open }),
+  resetSession: () => {
+    txSessionEpoch += 1;
+    for (const k of Object.keys(cartValidationSeqByTenant)) {
+      delete cartValidationSeqByTenant[k];
+    }
+    const fresh = emptyTenantCart();
+    set({
+      mode: TransactionMode.IMMEDIATE,
+      cartOpen: false,
+      activeTenantId: DEFAULT_TENANT_ID,
+      cartsByTenant: { [DEFAULT_TENANT_ID]: fresh },
+      ...projectCartFields(fresh),
+    });
+  },
 
     setDraftComment: (comment, tenantId) =>
       applyTenantUpdate(tenantId, (cart) => ({
@@ -498,6 +514,7 @@ export const useTransactionStore = createStore<TransactionState>((set, get) => {
     },
 
     validateOperations: async (ops, comment = "", modeOverride, tenantId) => {
+      const startEpoch = txSessionEpoch;
       const state = get();
       const targetTenant = normalizeTenantId(tenantId, state.activeTenantId);
       const mismatch = findCrossTenantOp(ops, targetTenant);
@@ -532,6 +549,9 @@ export const useTransactionStore = createStore<TransactionState>((set, get) => {
           operations: ops,
           ghostDraftId: activeGhost?.ghostDraftId ?? "",
         });
+        if (txSessionEpoch !== startEpoch) {
+          return response;
+        }
         const latestCart = get().cartsByTenant[targetTenant] ?? emptyTenantCart();
         if (
           reqSeq !== cartValidationSeqByTenant[targetTenant] ||
@@ -570,6 +590,9 @@ export const useTransactionStore = createStore<TransactionState>((set, get) => {
         });
         return response;
       } catch (err) {
+        if (txSessionEpoch !== startEpoch) {
+          throw err;
+        }
         const message = err instanceof Error ? err.message : "Validation request failed";
         if (reqSeq === cartValidationSeqByTenant[targetTenant]) {
           applyTenantUpdate(targetTenant, (cart) => ({
@@ -583,6 +606,7 @@ export const useTransactionStore = createStore<TransactionState>((set, get) => {
     },
 
     commitTransaction: async (ops, comment = "", opts) => {
+      const startEpoch = txSessionEpoch;
       const state = get();
       const targetTenant = normalizeTenantId(opts?.tenantId, state.activeTenantId);
       const targetCart = state.cartsByTenant[targetTenant] ?? emptyTenantCart();
@@ -650,6 +674,9 @@ export const useTransactionStore = createStore<TransactionState>((set, get) => {
           ghostDraftId: ghostId,
           ghostConfirmed,
         });
+        if (txSessionEpoch !== startEpoch) {
+          return response;
+        }
         if (opts?.fromDraftQueue) {
           const isActive = get().activeTenantId === targetTenant;
           let nextCartOpen: boolean | undefined;
@@ -713,6 +740,9 @@ export const useTransactionStore = createStore<TransactionState>((set, get) => {
         }
         return response;
       } catch (err) {
+        if (txSessionEpoch !== startEpoch) {
+          throw err;
+        }
         const message = err instanceof Error ? err.message : "Transaction commit failed";
         applyTenantUpdate(targetTenant, (cur) => ({
           ...cur,

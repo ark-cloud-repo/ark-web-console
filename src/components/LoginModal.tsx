@@ -5,8 +5,7 @@ import { useClusterStore } from "../store/clusterStore";
 
 export function LoginModal() {
   const authRequired = useClusterStore((s) => s.authRequired);
-  const setAuthRequired = useClusterStore((s) => s.setAuthRequired);
-  const refreshAll = useClusterStore((s) => s.refreshAll);
+  const completeLogin = useClusterStore((s) => s.completeLogin);
 
   const dialogRef = useRef<HTMLDialogElement>(null);
   const titleId = useId();
@@ -38,10 +37,9 @@ export function LoginModal() {
     setSubmitting(true);
     setError(null);
     try {
-      await loginWithPassword(trimmedUser, password);
+      const result = await loginWithPassword(trimmedUser, password);
       setPassword("");
-      setAuthRequired(false);
-      await refreshAll();
+      completeLogin(result.username);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Authentication failed");
     } finally {

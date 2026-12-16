@@ -10,15 +10,43 @@ import { nodeClient } from "../api/client";
 import { useClusterStore } from "../store/clusterStore";
 import { upgradePhaseLabel } from "../utils/format";
 
+function suggestNextTalosVersion(currentRaw?: string): string {
+  const match = currentRaw?.match(/v(\d+)\.(\d+)\.(\d+)/);
+  if (!match) return "v1.9.4";
+  const major = Number.parseInt(match[1], 10);
+  const minor = Number.parseInt(match[2], 10);
+  const patch = Number.parseInt(match[3], 10);
+  if (major < 1 || (major === 1 && minor < 9) || (major === 1 && minor === 9 && patch < 4)) {
+    return "v1.9.4";
+  }
+  return `v${major}.${minor}.${patch + 1}`;
+}
+
 export function SingleNodeUpgradeModal() {
   const targetNode = useClusterStore((s) => s.upgradeTargetNode);
   const setTargetNode = useClusterStore((s) => s.setUpgradeTargetNode);
+  const nodes = useClusterStore((s) => s.nodes);
   const refreshAll = useClusterStore((s) => s.refreshAll);
 
   const dialogRef = useRef<HTMLDialogElement>(null);
   const titleId = useId();
-  const [targetVersion, setTargetVersion] = useState("v1.9.4");
-  const [plan, setPlan] = useState<UpgradePlan | null>(null);
+  const [versionDraft, setVersionDraft] = useState<{ node: string; version: string } | null>(null);
+  const currentNode = targetNode ? nodes.find((n) => n.name === targetNode) : undefined;
+  const effectiveTargetVersion =
+    targetNode && versionDraft?.node === targetNode
+      ? versionDraft.version
+      : suggestNextTalosVersion(currentNode?.talosVersion);
+  const [planRecord, setPlanRecord] = useState<{
+    nodeName: string;
+    targetVersion: string;
+    plan: UpgradePlan;
+  } | null>(null);
+  const plan =
+    planRecord &&
+    planRecord.nodeName === targetNode &&
+    planRecord.targetVersion === effectiveTargetVersion
+      ? planRecord.plan
+      : null;
   const [loadingPlan, setLoadingPlan] = useState(false);
   const [confirmedShutdown, setConfirmedShutdown] = useState(false);
   const [liveEvent, setLiveEvent] = useState<UpgradeStatusEvent | null>(null);
@@ -34,28 +62,53 @@ export function SingleNodeUpgradeModal() {
       if (!dialog.open) {
         dialog.showModal();
       }
+      let active = true;
+      setPlanRecord(null);
       setConfirmedShutdown(false);
       setLiveEvent(null);
       setError(null);
+      if (!effectiveTargetVersion.trim()) {
+        setLoadingPlan(false);
+        return;
+      }
       setLoadingPlan(true);
       void nodeClient
         .planNodeUpgrade({
           name: targetNode,
-          targetTalosVersion: targetVersion,
+          targetTalosVersion: effectiveTargetVersion,
         })
         .then((res) => {
-          setPlan(res.plan ?? null);
+          if (!active) return;
+          setPlanRecord(
+            res.plan
+              ? {
+                  nodeName: targetNode,
+                  targetVersion: effectiveTargetVersion,
+                  plan: res.plan,
+                }
+              : null
+          );
         })
         .catch((err) => {
+          if (!active) return;
+          setPlanRecord(null);
           setError(err instanceof Error ? err.message : "Failed to plan upgrade");
         })
         .finally(() => {
+          if (!active) return;
           setLoadingPlan(false);
         });
-    } else if (dialog.open) {
-      dialog.close();
+      return () => {
+        active = false;
+      };
+    } else {
+      setPlanRecord(null);
+      setLoadingPlan(false);
+      if (dialog.open) {
+        dialog.close();
+      }
     }
-  }, [targetNode, targetVersion]);
+  }, [targetNode, effectiveTargetVersion]);
 
   useEffect(() => {
     return () => {
@@ -66,20 +119,32 @@ export function SingleNodeUpgradeModal() {
   const handleClose = () => {
     watchAbortRef.current?.abort();
     setUpgrading(false);
+    setLoadingPlan(false);
+    setPlanRecord(null);
+    setError(null);
+    setVersionDraft(null);
     setTargetNode(null);
   };
 
   const handleStartUpgrade = async () => {
-    if (!targetNode || !plan) return;
-    if (plan.requiresShutdownConfirmation && !confirmedShutdown) return;
+    if (
+      !targetNode ||
+      !planRecord ||
+      planRecord.nodeName !== targetNode ||
+      planRecord.targetVersion !== effectiveTargetVersion
+    ) {
+      return;
+    }
+    const currentPlan = planRecord.plan;
+    if (currentPlan.requiresShutdownConfirmation && !confirmedShutdown) return;
 
     setUpgrading(true);
     setError(null);
     try {
       const started = await nodeClient.startNodeUpgrade({
         name: targetNode,
-        targetTalosVersion: plan.targetTalosVersion,
-        planDigest: plan.planDigest,
+        targetTalosVersion: currentPlan.targetTalosVersion,
+        planDigest: currentPlan.planDigest,
         confirmVmShutdown: confirmedShutdown,
       });
 
@@ -116,7 +181,12 @@ export function SingleNodeUpgradeModal() {
     plan?.requiresShutdownConfirmation ||
     plan?.mode === UpgradeMode.SINGLE_NODE_SAFE_SHUTDOWN;
   const canStart =
-    !!plan && !loadingPlan && !upgrading && (!requiresGate || confirmedShutdown);
+    !!plan &&
+    planRecord?.nodeName === targetNode &&
+    planRecord?.targetVersion === effectiveTargetVersion &&
+    !loadingPlan &&
+    !upgrading &&
+    (!requiresGate || confirmedShutdown);
 
   return (
     <dialog
@@ -160,9 +230,13 @@ export function SingleNodeUpgradeModal() {
             <input
               id="upgrade-target-ver"
               type="text"
-              value={targetVersion}
+              value={effectiveTargetVersion}
               disabled={upgrading}
-              onChange={(e) => setTargetVersion(e.target.value)}
+              onChange={(e) => {
+                if (targetNode) {
+                  setVersionDraft({ node: targetNode, version: e.target.value });
+                }
+              }}
               className="mono-telemetry h-7 w-40 rounded-[4px] border border-[#27272a] bg-[#09090b] px-2.5 text-[12px] text-[#fafafa]"
             />
           </div>

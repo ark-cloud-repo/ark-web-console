@@ -27,6 +27,7 @@ export function WorkloadsView() {
   const [actionError, setActionError] = useState<string | null>(null);
   const mountedRef = useRef(true);
   const actionSeqRef = useRef(0);
+  const consoleAbortRef = useRef<AbortController | null>(null);
   const tableHeadingId = useId();
 
   useEffect(() => {
@@ -34,11 +35,15 @@ export function WorkloadsView() {
     return () => {
       mountedRef.current = false;
       actionSeqRef.current += 1;
+      consoleAbortRef.current?.abort();
+      consoleAbortRef.current = null;
     };
   }, []);
 
   useEffect(() => {
     actionSeqRef.current += 1;
+    consoleAbortRef.current?.abort();
+    consoleAbortRef.current = null;
     setActionError(null);
   }, [activeTenant]);
 
@@ -77,22 +82,37 @@ export function WorkloadsView() {
   };
 
   const handleOpenConsole = async (workload: Workload) => {
+    const startState = useClusterStore.getState();
+    const startEpoch = startState.sessionEpoch;
+    const requestTenant = startState.activeTenant;
     const reqSeq = ++actionSeqRef.current;
-    const requestTenant = activeTenant;
-    const isCurrent = () =>
-      mountedRef.current &&
-      useClusterStore.getState().activeTenant === requestTenant &&
-      actionSeqRef.current === reqSeq;
+    consoleAbortRef.current?.abort();
+    const controller = new AbortController();
+    consoleAbortRef.current = controller;
+    const isCurrent = () => {
+      const st = useClusterStore.getState();
+      return (
+        mountedRef.current &&
+        !controller.signal.aborted &&
+        !st.authRequired &&
+        st.sessionEpoch === startEpoch &&
+        st.activeTenant === requestTenant &&
+        actionSeqRef.current === reqSeq
+      );
+    };
     setActionError(null);
     try {
       const consoleKind =
         workload.kind === WorkloadKind.POD ? ConsoleKind.POD_EXEC : ConsoleKind.SERIAL;
-      const res = await workloadClient.openConsoleTicket({
-        tenantId: requestTenant,
-        workloadId: workload.id,
-        kind: consoleKind,
-        containerName: "",
-      });
+      const res = await workloadClient.openConsoleTicket(
+        {
+          tenantId: requestTenant,
+          workloadId: workload.id,
+          kind: consoleKind,
+          containerName: "",
+        },
+        { signal: controller.signal }
+      );
       if (!isCurrent()) return;
       setConsoleSession({
         workloadId: workload.id,
@@ -101,10 +121,16 @@ export function WorkloadsView() {
         wsPath: res.wsPath,
         ticket: res.ticket,
         containerName: "",
+        tenantId: requestTenant,
+        sessionEpoch: startEpoch,
       });
     } catch (err) {
       if (!isCurrent()) return;
       setActionError(err instanceof Error ? err.message : "Failed to open console");
+    } finally {
+      if (consoleAbortRef.current === controller) {
+        consoleAbortRef.current = null;
+      }
     }
   };
 
@@ -114,12 +140,20 @@ export function WorkloadsView() {
       setSelectedResource({ kind: "workload", id: workload.id });
       return;
     }
+    const startState = useClusterStore.getState();
+    const startEpoch = startState.sessionEpoch;
+    const requestTenant = startState.activeTenant;
     const reqSeq = ++actionSeqRef.current;
-    const requestTenant = activeTenant;
-    const isCurrent = () =>
-      mountedRef.current &&
-      useClusterStore.getState().activeTenant === requestTenant &&
-      actionSeqRef.current === reqSeq;
+    const isCurrent = () => {
+      const st = useClusterStore.getState();
+      return (
+        mountedRef.current &&
+        !st.authRequired &&
+        st.sessionEpoch === startEpoch &&
+        st.activeTenant === requestTenant &&
+        actionSeqRef.current === reqSeq
+      );
+    };
     setActionError(null);
     try {
       const res = await workloadClient.liveMigrateWorkload({
@@ -137,12 +171,20 @@ export function WorkloadsView() {
   };
 
   const handleDelete = async (workload: Workload) => {
+    const startState = useClusterStore.getState();
+    const startEpoch = startState.sessionEpoch;
+    const requestTenant = startState.activeTenant;
     const reqSeq = ++actionSeqRef.current;
-    const requestTenant = activeTenant;
-    const isCurrent = () =>
-      mountedRef.current &&
-      useClusterStore.getState().activeTenant === requestTenant &&
-      actionSeqRef.current === reqSeq;
+    const isCurrent = () => {
+      const st = useClusterStore.getState();
+      return (
+        mountedRef.current &&
+        !st.authRequired &&
+        st.sessionEpoch === startEpoch &&
+        st.activeTenant === requestTenant &&
+        actionSeqRef.current === reqSeq
+      );
+    };
     setActionError(null);
     try {
       const res = await workloadClient.deleteWorkload({
@@ -390,10 +432,20 @@ export function WorkloadsView() {
             Active Subnets
           </div>
           <div className="mono-telemetry mt-1 text-[13px] font-semibold text-[#38bdf8]">
-            {subnets.length} Kube-OVN
+            {subnets.filter((s) => s.synced).length} / {subnets.length} Synced
           </div>
           <div className="mt-2 h-1 w-full rounded-[4px] bg-[#09090b]">
-            <div className="h-full w-3/4 rounded-[4px] bg-[#38bdf8]" />
+            <div
+              data-testid="active-subnets-bar"
+              className="h-full rounded-[4px] bg-[#38bdf8]"
+              style={{
+                width: `${
+                  subnets.length > 0
+                    ? Math.round((subnets.filter((s) => s.synced).length / subnets.length) * 100)
+                    : 0
+                }%`,
+              }}
+            />
           </div>
         </div>
 
@@ -405,7 +457,17 @@ export function WorkloadsView() {
             {nodes.filter((n) => n.ready).length} / {nodes.length} Ready
           </div>
           <div className="mt-2 h-1 w-full rounded-[4px] bg-[#09090b]">
-            <div className="h-full w-full rounded-[4px] bg-[#38bdf8]" />
+            <div
+              data-testid="nodes-online-bar"
+              className="h-full rounded-[4px] bg-[#38bdf8]"
+              style={{
+                width: `${
+                  nodes.length > 0
+                    ? Math.round((nodes.filter((n) => n.ready).length / nodes.length) * 100)
+                    : 0
+                }%`,
+              }}
+            />
           </div>
         </div>
       </div>

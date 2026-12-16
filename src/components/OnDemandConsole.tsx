@@ -7,13 +7,20 @@ import { useClusterStore } from "../store/clusterStore";
 function buildWebSocketUrl(wsPath: string, ticket: string): string {
   const base = apiBaseUrl.replace(/^http/i, "ws").replace(/\/$/, "");
   const normalizedPath = wsPath.startsWith("/") ? wsPath : `/${wsPath}`;
-  const sep = normalizedPath.includes("?") ? "&" : "?";
-  return `${base}${normalizedPath}${sep}ticket=${encodeURIComponent(ticket)}`;
+  const url = new URL(`${base}${normalizedPath}`);
+  url.searchParams.delete("token");
+  if (ticket && !url.searchParams.has("ticket")) {
+    url.searchParams.set("ticket", ticket);
+  }
+  return url.toString();
 }
 
 export function OnDemandConsole() {
   const session = useClusterStore((s) => s.consoleSession);
   const setConsoleSession = useClusterStore((s) => s.setConsoleSession);
+  const sessionEpoch = useClusterStore((s) => s.sessionEpoch);
+  const activeTenant = useClusterStore((s) => s.activeTenant);
+  const authRequired = useClusterStore((s) => s.authRequired);
 
   const [lines, setLines] = useState<string[]>([]);
   const [command, setCommand] = useState("");
@@ -24,7 +31,14 @@ export function OnDemandConsole() {
   const logEndRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    if (!session) return;
+    if (
+      !session ||
+      authRequired ||
+      session.sessionEpoch !== sessionEpoch ||
+      session.tenantId !== activeTenant
+    ) {
+      return;
+    }
     const url = buildWebSocketUrl(session.wsPath, session.ticket);
     setWsState("connecting");
     setLines([
@@ -72,13 +86,20 @@ export function OnDemandConsole() {
       ws.close();
       wsRef.current = null;
     };
-  }, [session]);
+  }, [session, authRequired, sessionEpoch, activeTenant]);
 
   useEffect(() => {
     logEndRef.current?.scrollIntoView({ block: "end" });
   }, [lines]);
 
-  if (!session) return null;
+  if (
+    !session ||
+    authRequired ||
+    session.sessionEpoch !== sessionEpoch ||
+    session.tenantId !== activeTenant
+  ) {
+    return null;
+  }
 
   const handleSend = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();

@@ -906,14 +906,15 @@ export function AuditHistoryModal() {
                       <button
                         type="button"
                         disabled={rollingBack || !impact.safeDryRunPassed}
+                        title={selectedActivity.revisionId}
                         onClick={() => void handleExecuteRollback(selectedActivity.id)}
                         className="mt-2 flex h-8 w-full items-center justify-center gap-1.5 rounded-[4px] bg-[#f43f5e] px-3 text-[12px] font-medium text-[#fafafa] hover:opacity-90 disabled:opacity-40"
                       >
-                        <RotateCcw className="h-3.5 w-3.5" />
-                        <span>
+                        <RotateCcw className="h-3.5 w-3.5 shrink-0" />
+                        <span className="truncate">
                           {rollingBack
                             ? "Executing Rollback..."
-                            : `Rollback Before #${selectedActivity.revisionId}`}
+                            : `Rollback Before #${shortRev(selectedActivity.revisionId)}`}
                         </span>
                       </button>
                     </div>

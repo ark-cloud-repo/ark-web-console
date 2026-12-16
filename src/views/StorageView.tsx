@@ -1,7 +1,7 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { Camera, Plus, Trash2, X } from "lucide-react";
 import { VolumeAccessMode } from "@ark/proto/ark/v1/storage_pb";
-import { OperationAction, ResourceKind } from "@ark/proto/ark/v1/transaction_pb";
+import { OperationAction, ResourceKind, TransactionMode } from "@ark/proto/ark/v1/transaction_pb";
 import { storageClient } from "../api/client";
 import { useClusterStore } from "../store/clusterStore";
 import {
@@ -50,6 +50,9 @@ export function StorageView() {
   const refreshAll = useClusterStore((s) => s.refreshAll);
   const applyMutationReceipt = useClusterStore((s) => s.applyMutationReceipt);
 
+  const txMode = useTransactionStore((s) => s.mode);
+  const addToDraft = useTransactionStore((s) => s.addToDraft);
+  const setCartOpen = useTransactionStore((s) => s.setCartOpen);
   const validateSingleOperation = useTransactionStore((s) => s.validateSingleOperation);
   const commitTransaction = useTransactionStore((s) => s.commitTransaction);
   const validating = useTransactionStore((s) => s.validating);
@@ -196,8 +199,17 @@ export function StorageView() {
       submitSeqRef.current === reqSeq &&
       useClusterStore.getState().createVolumeOpen;
     try {
+      const op = buildVolumeOp(requestTenant);
+      if (txMode === TransactionMode.STAGED) {
+        addToDraft(op, requestTenant);
+        setVolName("");
+        setValidationNote(null);
+        setCreateVolumeOpen(false);
+        setCartOpen(true);
+        return;
+      }
       const res = await commitTransaction(
-        [buildVolumeOp(requestTenant)],
+        [op],
         `Create volume ${volName.trim()}`,
         { tenantId: requestTenant }
       );
@@ -654,7 +666,11 @@ export function StorageView() {
                 disabled={committing}
                 className="h-8 rounded-[4px] bg-[#8b5cf6] px-3.5 text-[12px] font-medium text-[#fafafa] hover:bg-[#a78bfa]"
               >
-                {committing ? "Committing..." : "Create Volume"}
+                {txMode === TransactionMode.STAGED
+                  ? "Stage to Draft Cart"
+                  : committing
+                    ? "Committing..."
+                    : "Create Volume"}
               </button>
             </div>
           </form>

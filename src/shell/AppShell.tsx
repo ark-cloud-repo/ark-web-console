@@ -4,6 +4,7 @@ import {
   HardDrive,
   History,
   Layers,
+  LogOut,
   Network,
   Search,
   Server,
@@ -38,6 +39,10 @@ export function AppShell({ children, inspector }: AppShellProps) {
   const setTxActiveTenant = useTransactionStore((s) => s.setActiveTenant);
   const draftQueue = useTransactionStore((s) => s.draftQueue);
   const setCartOpen = useTransactionStore((s) => s.setCartOpen);
+  const authUser = useClusterStore((s) => s.authUser);
+  const authTokenPresent = useClusterStore((s) => s.authTokenPresent);
+  const signOut = useClusterStore((s) => s.signOut);
+  const operatorBadge = authUser ? authUser.slice(0, 2).toUpperCase() : "OP";
 
   useEffect(() => {
     setTxActiveTenant(activeTenant);
@@ -197,11 +202,23 @@ export function AppShell({ children, inspector }: AppShellProps) {
           </button>
 
           <span
-            title="Platform Operator"
+            title={authUser ? `Signed in as ${authUser}` : "Platform Operator"}
             className="flex h-6 w-6 items-center justify-center rounded-[4px] border border-[#8b5cf6]/50 bg-[#8b5cf6]/20 text-[10px] font-semibold text-[#a78bfa]"
           >
-            OP
+            {operatorBadge}
           </span>
+          {authTokenPresent ? (
+            <button
+              type="button"
+              data-testid="sign-out-btn"
+              aria-label="Sign Out"
+              title="Sign Out"
+              onClick={signOut}
+              className="inline-flex h-6 items-center justify-center rounded-[4px] border border-[#27272a] bg-[#09090b] px-1.5 text-[#a1a1aa] hover:border-[#f43f5e]/50 hover:text-[#f43f5e]"
+            >
+              <LogOut className="h-3 w-3" />
+            </button>
+          ) : null}
         </div>
       </header>
 

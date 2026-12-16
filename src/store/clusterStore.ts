@@ -1,4 +1,5 @@
 import { create as createStore } from "zustand";
+import { useTransactionStore } from "./transactionStore";
 import { ActivityStatus, type ActivityEvent } from "@ark/proto/ark/v1/activity_pb";
 import {
   ActionType,
@@ -13,6 +14,10 @@ import type { StoragePool, Volume, VolumeSnapshot } from "@ark/proto/ark/v1/stor
 import { type ConsoleKind, type Workload } from "@ark/proto/ark/v1/workload_pb";
 import {
   activityClient,
+  advanceAuthSession,
+  clearAuthToken,
+  getAuthSessionGeneration,
+  getAuthToken,
   networkClient,
   nodeClient,
   pluginClient,
@@ -37,6 +42,8 @@ export interface ConsoleSession {
   wsPath: string;
   ticket: string;
   containerName: string;
+  tenantId: string;
+  sessionEpoch: number;
 }
 
 export interface ClusterState {
@@ -65,22 +72,75 @@ export interface ClusterState {
   createWorkloadOpen: boolean;
   createSubnetOpen: boolean;
   createVolumeOpen: boolean;
+  authChecked: boolean;
   authRequired: boolean;
+  sessionEpoch: number;
+  authUser: string | null;
+  authTokenPresent: boolean;
   setActiveTenant: (tenant: string) => void;
   setActiveNav: (nav: ActiveNav) => void;
   setSelectedResource: (res: SelectedResource | null) => void;
-  setConsoleSession: (session: ConsoleSession | null) => void;
+  setConsoleSession: (
+    session: ConsoleSession | null,
+    options?: { requireSelectedWorkloadId?: string }
+  ) => void;
   setAuditModalOpen: (open: boolean) => void;
   setQuickJumperOpen: (open: boolean) => void;
   setUpgradeTargetNode: (nodeName: string | null) => void;
   setCreateWorkloadOpen: (open: boolean) => void;
   setCreateSubnetOpen: (open: boolean) => void;
   setCreateVolumeOpen: (open: boolean) => void;
+  setAuthChecked: (checked: boolean) => void;
   setAuthRequired: (required: boolean) => void;
+  setAuthUser: (user: string | null) => void;
+  setAuthTokenPresent: (present: boolean) => void;
+  completeLogin: (username: string) => void;
+  signOut: () => void;
   addSnapshot: (snapshot: VolumeSnapshot) => void;
   applyMutationReceipt: (receipt?: MutationReceipt, activity?: ActivityEvent, expectedTenant?: string) => void;
   refreshAll: () => Promise<void>;
   startStreams: () => () => void;
+}
+
+const INITIAL_TENANTS = ["prod-core", "staging-edge", "default"];
+
+function sessionResetState(
+  state: ClusterState,
+  authFields: Pick<ClusterState, "authRequired" | "authUser" | "authTokenPresent">
+) {
+  return {
+    sessionEpoch: state.sessionEpoch + 1,
+    activeTenant: "prod-core",
+    tenants: INITIAL_TENANTS,
+    activeNav: "workloads" as ActiveNav,
+    selectedResource: null,
+    consoleSession: null,
+    auditModalOpen: false,
+    quickJumperOpen: false,
+    upgradeTargetNode: null,
+    createWorkloadOpen: false,
+    createSubnetOpen: false,
+    createVolumeOpen: false,
+    workloads: [],
+    vpcs: [],
+    subnets: [],
+    storagePools: [],
+    volumes: [],
+    snapshots: [],
+    nodes: [],
+    activities: [],
+    plugins: [],
+    latestRevision: "000000",
+    syncState: "synced" as const,
+    loading: false,
+    lastError: null,
+    ...authFields,
+  };
+}
+
+function beginSessionBoundary() {
+  refreshSeq += 1;
+  useTransactionStore.getState().resetSession();
 }
 
 function deriveSyncState(
@@ -146,7 +206,11 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
   createWorkloadOpen: false,
   createSubnetOpen: false,
   createVolumeOpen: false,
+  authChecked: false,
   authRequired: false,
+  sessionEpoch: 0,
+  authUser: null,
+  authTokenPresent: Boolean(getAuthToken()),
 
   setActiveTenant: (tenant) => {
     refreshSeq += 1;
@@ -160,22 +224,70 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
       latestRevision: "000000",
       selectedResource: null,
       consoleSession: null,
-      loading: true,
+      loading: !get().authRequired,
       lastError: null,
     });
-    void get().refreshAll();
+    if (!get().authRequired) {
+      void get().refreshAll();
+    }
   },
 
   setActiveNav: (nav) => set({ activeNav: nav }),
   setSelectedResource: (res) => set({ selectedResource: res }),
-  setConsoleSession: (session) => set({ consoleSession: session }),
+  setConsoleSession: (session, options) =>
+    set((state) => {
+      if (session === null) {
+        return { consoleSession: null };
+      }
+      if (
+        state.authRequired ||
+        session.sessionEpoch !== state.sessionEpoch ||
+        session.tenantId !== state.activeTenant
+      ) {
+        return state;
+      }
+      if (
+        options?.requireSelectedWorkloadId &&
+        (state.selectedResource?.kind !== "workload" ||
+          state.selectedResource.id !== options.requireSelectedWorkloadId)
+      ) {
+        return state;
+      }
+      return { consoleSession: session };
+    }),
   setAuditModalOpen: (open) => set({ auditModalOpen: open }),
   setQuickJumperOpen: (open) => set({ quickJumperOpen: open }),
   setUpgradeTargetNode: (nodeName) => set({ upgradeTargetNode: nodeName }),
   setCreateWorkloadOpen: (open) => set({ createWorkloadOpen: open }),
   setCreateSubnetOpen: (open) => set({ createSubnetOpen: open }),
   setCreateVolumeOpen: (open) => set({ createVolumeOpen: open }),
+  setAuthChecked: (checked) => set({ authChecked: checked }),
   setAuthRequired: (required) => set({ authRequired: required }),
+  setAuthUser: (user) => set({ authUser: user }),
+  setAuthTokenPresent: (present) => set({ authTokenPresent: present }),
+  completeLogin: (username) => {
+    advanceAuthSession();
+    beginSessionBoundary();
+    set((state) =>
+      sessionResetState(state, {
+        authUser: username,
+        authTokenPresent: true,
+        authRequired: false,
+      })
+    );
+  },
+  signOut: () => {
+    clearAuthToken();
+    advanceAuthSession();
+    beginSessionBoundary();
+    set((state) =>
+      sessionResetState(state, {
+        authRequired: true,
+        authUser: null,
+        authTokenPresent: false,
+      })
+    );
+  },
 
   addSnapshot: (snapshot) =>
     set((state) => ({
@@ -185,6 +297,7 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
   applyMutationReceipt: (receipt, activity, expectedTenant) =>
     set((state) => {
       if (
+        state.authRequired ||
         (expectedTenant && state.activeTenant !== expectedTenant) ||
         (activity?.tenantId && activity.tenantId !== state.activeTenant)
       ) {
@@ -204,6 +317,8 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
   refreshAll: async () => {
     const reqSeq = ++refreshSeq;
     const tenantId = get().activeTenant;
+    const startEpoch = get().sessionEpoch;
+    if (get().authRequired) return;
     set({ loading: true });
 
     const [
@@ -271,7 +386,12 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
           : "Control plane unreachable"
         : null;
 
-    if (reqSeq !== refreshSeq || get().activeTenant !== tenantId) {
+    if (
+      reqSeq !== refreshSeq ||
+      get().activeTenant !== tenantId ||
+      get().sessionEpoch !== startEpoch ||
+      get().authRequired
+    ) {
       return;
     }
 
@@ -302,14 +422,28 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
           continue;
         }
         const tenantId = get().activeTenant;
+        const startEpoch = get().sessionEpoch;
         try {
           for await (const msg of workloadClient.watchWorkloads(
             { tenantId },
             { signal: controller.signal }
           )) {
-            if (controller.signal.aborted || get().activeTenant !== tenantId) break;
+            if (
+              controller.signal.aborted ||
+              get().activeTenant !== tenantId ||
+              get().sessionEpoch !== startEpoch ||
+              get().authRequired
+            ) {
+              break;
+            }
             set((state) => {
-              if (state.activeTenant !== tenantId) return state;
+              if (
+                state.activeTenant !== tenantId ||
+                state.sessionEpoch !== startEpoch ||
+                state.authRequired
+              ) {
+                return state;
+              }
               let next = state.workloads;
               if (msg.eventType === WatchEventType.SNAPSHOT && msg.workload) {
                 const exists = state.workloads.some((w) => w.id === msg.workload?.id);
@@ -348,15 +482,30 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
           continue;
         }
         const tenantId = get().activeTenant;
+        const startEpoch = get().sessionEpoch;
         try {
           for await (const msg of activityClient.watchActivities(
             { tenantId },
             { signal: controller.signal }
           )) {
-            if (controller.signal.aborted || get().activeTenant !== tenantId || !msg.event) break;
+            if (
+              controller.signal.aborted ||
+              get().activeTenant !== tenantId ||
+              get().sessionEpoch !== startEpoch ||
+              get().authRequired ||
+              !msg.event
+            ) {
+              break;
+            }
             const event = msg.event;
             set((state) => {
-              if (state.activeTenant !== tenantId) return state;
+              if (
+                state.activeTenant !== tenantId ||
+                state.sessionEpoch !== startEpoch ||
+                state.authRequired
+              ) {
+                return state;
+              }
               const exists = state.activities.some((a) => a.id === event.id);
               const nextActivities = exists
                 ? state.activities.map((a) => (a.id === event.id ? event : a))
@@ -384,6 +533,18 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
   },
 }));
 
-registerUnauthorizedHandler(() => {
-  useClusterStore.getState().setAuthRequired(true);
+registerUnauthorizedHandler((failedGen) => {
+  if (failedGen !== getAuthSessionGeneration()) {
+    return;
+  }
+  clearAuthToken();
+  advanceAuthSession();
+  beginSessionBoundary();
+  useClusterStore.setState((state) =>
+    sessionResetState(state, {
+      authRequired: true,
+      authUser: null,
+      authTokenPresent: false,
+    })
+  );
 });

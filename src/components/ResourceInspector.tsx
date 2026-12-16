@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   ArrowRightLeft,
   Pause,
@@ -42,33 +42,106 @@ export function ResourceInspector() {
   const [floatingWorkloadId, setFloatingWorkloadId] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+  const actionSeqRef = useRef(0);
+  const consoleAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      actionSeqRef.current += 1;
+      consoleAbortRef.current?.abort();
+      consoleAbortRef.current = null;
+    };
+  }, []);
+
+  const selectedKey = selected
+    ? selected.kind === "node"
+      ? `node:${selected.name}`
+      : `${selected.kind}:${selected.id}`
+    : "";
+
+  useEffect(() => {
+    actionSeqRef.current += 1;
+    consoleAbortRef.current?.abort();
+    consoleAbortRef.current = null;
+    setBusy(false);
+    setError(null);
+  }, [activeTenant, selectedKey]);
 
   if (!selected) return null;
 
+  const isMutationCurrent = (startEpoch: number, startTenant: string, reqSeq: number) => {
+    const st = useClusterStore.getState();
+    return (
+      mountedRef.current &&
+      actionSeqRef.current === reqSeq &&
+      !st.authRequired &&
+      st.sessionEpoch === startEpoch &&
+      st.activeTenant === startTenant
+    );
+  };
+
   const openConsole = async (workloadId: string, workloadName: string, kind: WorkloadKind) => {
+    const startState = useClusterStore.getState();
+    const startEpoch = startState.sessionEpoch;
+    const startTenant = startState.activeTenant;
+    const reqSeq = ++actionSeqRef.current;
+    consoleAbortRef.current?.abort();
+    const controller = new AbortController();
+    consoleAbortRef.current = controller;
+    const isCurrent = () => {
+      const st = useClusterStore.getState();
+      return (
+        mountedRef.current &&
+        !controller.signal.aborted &&
+        actionSeqRef.current === reqSeq &&
+        !st.authRequired &&
+        st.sessionEpoch === startEpoch &&
+        st.activeTenant === startTenant &&
+        st.selectedResource?.kind === "workload" &&
+        st.selectedResource.id === workloadId
+      );
+    };
     setBusy(true);
     setError(null);
     try {
       const consoleKind =
         kind === WorkloadKind.POD ? ConsoleKind.POD_EXEC : ConsoleKind.SERIAL;
-      const res = await workloadClient.openConsoleTicket({
-        tenantId: activeTenant,
-        workloadId,
-        kind: consoleKind,
-        containerName: "",
-      });
-      setConsoleSession({
-        workloadId,
-        workloadName,
-        kind: consoleKind,
-        wsPath: res.wsPath,
-        ticket: res.ticket,
-        containerName: "",
-      });
+      const res = await workloadClient.openConsoleTicket(
+        {
+          tenantId: startTenant,
+          workloadId,
+          kind: consoleKind,
+          containerName: "",
+        },
+        { signal: controller.signal }
+      );
+      if (!isCurrent()) return;
+      setConsoleSession(
+        {
+          workloadId,
+          workloadName,
+          kind: consoleKind,
+          wsPath: res.wsPath,
+          ticket: res.ticket,
+          containerName: "",
+          tenantId: startTenant,
+          sessionEpoch: startEpoch,
+        },
+        { requireSelectedWorkloadId: workloadId }
+      );
     } catch (err) {
+      if (!isCurrent()) return;
       setError(err instanceof Error ? err.message : "Failed to open console ticket");
     } finally {
-      setBusy(false);
+      if (consoleAbortRef.current === controller) {
+        consoleAbortRef.current = null;
+      }
+      if (isMutationCurrent(startEpoch, startTenant, reqSeq)) {
+        setBusy(false);
+      }
     }
   };
 
@@ -81,39 +154,55 @@ export function ResourceInspector() {
     const targetNode = migrateNode || otherNodes[0]?.name || "";
 
     const handlePower = async (action: PowerAction) => {
+      const startState = useClusterStore.getState();
+      const startEpoch = startState.sessionEpoch;
+      const startTenant = startState.activeTenant;
+      const reqSeq = ++actionSeqRef.current;
       setBusy(true);
       setError(null);
       try {
         const res = await workloadClient.powerActionWorkload({
-          tenantId: activeTenant,
+          tenantId: startTenant,
           id: workload.id,
           action,
         });
-        applyMutationReceipt(res.receipt);
+        if (!isMutationCurrent(startEpoch, startTenant, reqSeq)) return;
+        applyMutationReceipt(res.receipt, undefined, startTenant);
         await refreshAll();
       } catch (err) {
+        if (!isMutationCurrent(startEpoch, startTenant, reqSeq)) return;
         setError(err instanceof Error ? err.message : "Power action failed");
       } finally {
-        setBusy(false);
+        if (isMutationCurrent(startEpoch, startTenant, reqSeq)) {
+          setBusy(false);
+        }
       }
     };
 
     const handleMigrate = async () => {
       if (!targetNode) return;
+      const startState = useClusterStore.getState();
+      const startEpoch = startState.sessionEpoch;
+      const startTenant = startState.activeTenant;
+      const reqSeq = ++actionSeqRef.current;
       setBusy(true);
       setError(null);
       try {
         const res = await workloadClient.liveMigrateWorkload({
-          tenantId: activeTenant,
+          tenantId: startTenant,
           id: workload.id,
           targetNode,
         });
-        applyMutationReceipt(res.receipt);
+        if (!isMutationCurrent(startEpoch, startTenant, reqSeq)) return;
+        applyMutationReceipt(res.receipt, undefined, startTenant);
         await refreshAll();
       } catch (err) {
+        if (!isMutationCurrent(startEpoch, startTenant, reqSeq)) return;
         setError(err instanceof Error ? err.message : "Live migration failed");
       } finally {
-        setBusy(false);
+        if (isMutationCurrent(startEpoch, startTenant, reqSeq)) {
+          setBusy(false);
+        }
       }
     };
 
@@ -397,40 +486,56 @@ export function ResourceInspector() {
 
     const handleAttachFloatingIp = async () => {
       if (!chosenWorkloadId || !floatingIpInput.trim()) return;
+      const startState = useClusterStore.getState();
+      const startEpoch = startState.sessionEpoch;
+      const startTenant = startState.activeTenant;
+      const reqSeq = ++actionSeqRef.current;
       setBusy(true);
       setError(null);
       try {
         const res = await networkClient.attachFloatingIp({
-          tenantId: activeTenant,
+          tenantId: startTenant,
           workloadId: chosenWorkloadId,
           nicName: "eth0",
           floatingIp: floatingIpInput.trim(),
         });
-        applyMutationReceipt(res.receipt);
+        if (!isMutationCurrent(startEpoch, startTenant, reqSeq)) return;
+        applyMutationReceipt(res.receipt, undefined, startTenant);
         await refreshAll();
       } catch (err) {
+        if (!isMutationCurrent(startEpoch, startTenant, reqSeq)) return;
         setError(err instanceof Error ? err.message : "Failed to attach floating IP");
       } finally {
-        setBusy(false);
+        if (isMutationCurrent(startEpoch, startTenant, reqSeq)) {
+          setBusy(false);
+        }
       }
     };
 
     const handleToggleNat = async () => {
+      const startState = useClusterStore.getState();
+      const startEpoch = startState.sessionEpoch;
+      const startTenant = startState.activeTenant;
+      const reqSeq = ++actionSeqRef.current;
       setBusy(true);
       setError(null);
       try {
         const res = await networkClient.updateSubnet({
-          tenantId: activeTenant,
+          tenantId: startTenant,
           id: subnet.id,
           natOutgoing: !subnet.natOutgoing,
           securityRules: subnet.securityRules,
         });
-        applyMutationReceipt(res.receipt);
+        if (!isMutationCurrent(startEpoch, startTenant, reqSeq)) return;
+        applyMutationReceipt(res.receipt, undefined, startTenant);
         await refreshAll();
       } catch (err) {
+        if (!isMutationCurrent(startEpoch, startTenant, reqSeq)) return;
         setError(err instanceof Error ? err.message : "Failed to update subnet");
       } finally {
-        setBusy(false);
+        if (isMutationCurrent(startEpoch, startTenant, reqSeq)) {
+          setBusy(false);
+        }
       }
     };
 
