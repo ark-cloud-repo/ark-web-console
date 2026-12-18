@@ -12,7 +12,7 @@ import type { CatalogImage } from "@ark/proto/ark/v1/image_pb";
 import type { Subnet, Vpc } from "@ark/proto/ark/v1/network_pb";
 import type { Node } from "@ark/proto/ark/v1/node_pb";
 import type { PluginManifest } from "@ark/proto/ark/v1/plugin_pb";
-import type { StorageBackend } from "@ark/proto/ark/v1/storage_admin_pb";
+import type { NodeDisk, StorageBackend } from "@ark/proto/ark/v1/storage_admin_pb";
 import type { StoragePool, Volume, VolumeSnapshot } from "@ark/proto/ark/v1/storage_pb";
 import { type ConsoleKind, type Workload } from "@ark/proto/ark/v1/workload_pb";
 import {
@@ -65,6 +65,10 @@ export interface ClusterState {
   storageBackendsLoaded: boolean;
   storageBackendsError: string | null;
   reconcilingDefaultPool: string | null;
+  nodeDisks: NodeDisk[];
+  nodeDisksLoaded: boolean;
+  nodeDisksError: string | null;
+  nodeDisksLastObservedAt: number | null;
   volumes: Volume[];
   snapshots: VolumeSnapshot[];
   nodes: Node[];
@@ -106,6 +110,12 @@ export interface ClusterState {
   upsertStoragePool: (pool: StoragePool) => void;
   removeStoragePool: (poolName: string) => void;
   setReconcilingDefaultPool: (poolName: string | null) => void;
+  upsertNodeDisk: (disk: NodeDisk) => void;
+  setNodeDisksSnapshot: (
+    disks: NodeDisk[],
+    meta?: { talosInClusterApiAvailable?: boolean; singleNodeCluster?: boolean; nodeName?: string }
+  ) => void;
+  refreshNodeDisks: (nodeName?: string) => Promise<void>;
   setCreateWorkloadOpen: (open: boolean) => void;
   setCreateSubnetOpen: (open: boolean) => void;
   setCreateVolumeOpen: (open: boolean) => void;
@@ -151,6 +161,10 @@ function sessionResetState(
     storageBackendsLoaded: false,
     storageBackendsError: null,
     reconcilingDefaultPool: null,
+    nodeDisks: [],
+    nodeDisksLoaded: false,
+    nodeDisksError: null,
+    nodeDisksLastObservedAt: null,
     volumes: [],
     snapshots: [],
     nodes: [],
@@ -164,8 +178,15 @@ function sessionResetState(
   };
 }
 
+function sameNodeDisk(a: NodeDisk, b: NodeDisk): boolean {
+  if (a.nodeName !== b.nodeName) return false;
+  if (a.stableId && b.stableId) return a.stableId === b.stableId;
+  return a.devPath !== "" && a.devPath === b.devPath;
+}
+
 function beginSessionBoundary() {
   refreshSeq += 1;
+  nodeDiskRefreshSeq += 1;
   useTransactionStore.getState().resetSession();
 }
 
@@ -205,6 +226,7 @@ const fromWorkload = workloads.find((w) => w.revision?.id)?.revision?.id;
 }
 
 let refreshSeq = 0;
+let nodeDiskRefreshSeq = 0;
 
 export const useClusterStore = createStore<ClusterState>((set, get) => ({
   tenants: ["prod-core", "staging-edge", "default"],
@@ -220,6 +242,10 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
   storageBackendsLoaded: false,
   storageBackendsError: null,
   reconcilingDefaultPool: null,
+  nodeDisks: [],
+  nodeDisksLoaded: false,
+  nodeDisksError: null,
+  nodeDisksLastObservedAt: null,
   volumes: [],
   snapshots: [],
   nodes: [],
@@ -337,6 +363,73 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
         state.reconcilingDefaultPool === poolName ? null : state.reconcilingDefaultPool,
     })),
   setReconcilingDefaultPool: (poolName) => set({ reconcilingDefaultPool: poolName }),
+  upsertNodeDisk: (disk) =>
+    set((state) => {
+      const exists = state.nodeDisks.some((cur) => sameNodeDisk(cur, disk));
+      return {
+        nodeDisks: exists
+          ? state.nodeDisks.map((cur) => (sameNodeDisk(cur, disk) ? disk : cur))
+          : [...state.nodeDisks, disk],
+        nodeDisksLoaded: true,
+        nodeDisksError: null,
+        nodeDisksLastObservedAt: Date.now(),
+      };
+    }),
+  setNodeDisksSnapshot: (disks, meta) =>
+    set((state) => {
+      const targetNode = meta?.nodeName?.trim() ?? "";
+      const nextDisks = targetNode
+        ? [...state.nodeDisks.filter((d) => d.nodeName !== targetNode), ...disks]
+        : disks;
+      return {
+        nodeDisks: nextDisks,
+        nodeDisksLoaded: true,
+        nodeDisksError: null,
+        nodeDisksLastObservedAt: Date.now(),
+        talosInClusterApiAvailable:
+          meta?.talosInClusterApiAvailable ?? state.talosInClusterApiAvailable,
+        singleNodeCluster: meta?.singleNodeCluster ?? state.singleNodeCluster,
+      };
+    }),
+  refreshNodeDisks: async (nodeName) => {
+    if (get().authRequired) return;
+    const reqSeq = ++nodeDiskRefreshSeq;
+    const startEpoch = get().sessionEpoch;
+    const targetNode = nodeName?.trim() ?? "";
+    try {
+      const res = await storageAdminClient.listNodeDisks({ nodeName: targetNode });
+      if (
+        reqSeq !== nodeDiskRefreshSeq ||
+        get().sessionEpoch !== startEpoch ||
+        get().authRequired
+      ) {
+        return;
+      }
+      get().setNodeDisksSnapshot(res.disks, {
+        talosInClusterApiAvailable: res.talosInClusterApiAvailable,
+        singleNodeCluster: res.singleNodeCluster,
+        nodeName: targetNode || undefined,
+      });
+    } catch (err) {
+      if (
+        reqSeq !== nodeDiskRefreshSeq ||
+        get().sessionEpoch !== startEpoch ||
+        get().authRequired
+      ) {
+        return;
+      }
+      if (err instanceof ConnectError && err.code === Code.Unimplemented) {
+        set({
+          nodeDisksLoaded: false,
+          nodeDisksError: "Storage admin API unavailable on current control plane.",
+        });
+      } else {
+        set({
+          nodeDisksError: "Failed to load node disks.",
+        });
+      }
+    }
+  },
   setCreateWorkloadOpen: (open) => set({ createWorkloadOpen: open }),
   setCreateSubnetOpen: (open) => set({ createSubnetOpen: open }),
   setCreateVolumeOpen: (open) => set({ createVolumeOpen: open }),
@@ -395,6 +488,7 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
 
   refreshAll: async () => {
     const reqSeq = ++refreshSeq;
+    const diskSeq = nodeDiskRefreshSeq;
     const tenantId = get().activeTenant;
     const startEpoch = get().sessionEpoch;
     if (get().authRequired) return;
@@ -407,6 +501,7 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
       subnetsRes,
       poolsRes,
       backendsRes,
+      nodeDisksRes,
       volumesRes,
       nodesRes,
       activitiesRes,
@@ -418,6 +513,7 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
       networkClient.listSubnets({ tenantId, vpcId: "" }),
       storageClient.listStoragePools({}),
       storageAdminClient.listStorageBackends({}),
+      storageAdminClient.listNodeDisks({ nodeName: "" }),
       storageClient.listVolumes({ tenantId }),
       nodeClient.listNodes({}),
       activityClient.listActivities({
@@ -459,6 +555,29 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
     } else {
       storageBackendsError = "Failed to load storage backends";
     }
+    let nodeDisks = get().nodeDisks;
+    let nodeDisksLoaded = get().nodeDisksLoaded;
+    let nodeDisksError = get().nodeDisksError;
+    let nodeDisksLastObservedAt = get().nodeDisksLastObservedAt;
+    if (diskSeq === nodeDiskRefreshSeq) {
+      if (nodeDisksRes.status === "fulfilled") {
+        nodeDisks = nodeDisksRes.value.disks;
+        nodeDisksLoaded = true;
+        nodeDisksError = null;
+        nodeDisksLastObservedAt = Date.now();
+        if (backendsRes.status !== "fulfilled") {
+          talosInClusterApiAvailable = nodeDisksRes.value.talosInClusterApiAvailable;
+        }
+      } else if (
+        nodeDisksRes.reason instanceof ConnectError &&
+        nodeDisksRes.reason.code === Code.Unimplemented
+      ) {
+        nodeDisksLoaded = false;
+        nodeDisksError = "Storage admin API unavailable on current control plane.";
+      } else {
+        nodeDisksError = "Failed to load node disks.";
+      }
+    }
     const volumes =
       volumesRes.status === "fulfilled" ? volumesRes.value.volumes : get().volumes;
     const nodes = nodesRes.status === "fulfilled" ? nodesRes.value.nodes : get().nodes;
@@ -467,7 +586,9 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
         ? nodesRes.value.singleNodeCluster
         : backendsRes.status === "fulfilled"
           ? backendsRes.value.singleNodeCluster
-          : get().singleNodeCluster;
+          : nodeDisksRes.status === "fulfilled"
+            ? nodeDisksRes.value.singleNodeCluster
+            : get().singleNodeCluster;
     const activities =
       activitiesRes.status === "fulfilled"
         ? activitiesRes.value.events
@@ -522,6 +643,10 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
       storageBackendsLoaded,
       storageBackendsError,
       reconcilingDefaultPool,
+      nodeDisks,
+      nodeDisksLoaded,
+      nodeDisksError,
+      nodeDisksLastObservedAt,
       volumes,
       nodes,
       singleNodeCluster,
@@ -863,15 +988,105 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
               };
             });
           }
-          if (
-            !controller.signal.aborted &&
-            get().sessionEpoch === startEpoch &&
-            !get().authRequired &&
-            sawSnapshotFrame &&
-            ((pendingBackends && pendingBackends.length > 0) ||
-              (pendingPools && pendingPools.length > 0))
-          ) {
-            flushPendingSnapshot(false);
+        } catch {
+          if (controller.signal.aborted) break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 3000));
+      }
+    };
+
+    const runNodeDiskStream = async () => {
+      while (!controller.signal.aborted) {
+        if (get().authRequired) {
+          await new Promise((resolve) => setTimeout(resolve, 3000));
+          continue;
+        }
+        const startEpoch = get().sessionEpoch;
+        try {
+          let pendingDisks: NodeDisk[] | null = null;
+          let sawSnapshotFrame = false;
+          const flushPendingSnapshot = (replaceEmpty: boolean) => {
+            if (pendingDisks === null) {
+              return;
+            }
+            const nextDisks = pendingDisks;
+            pendingDisks = null;
+            set((state) => {
+              if (state.sessionEpoch !== startEpoch || state.authRequired) {
+                return state;
+              }
+              const updates: Partial<ClusterState> = {
+                nodeDisksLoaded: true,
+                nodeDisksError: null,
+                nodeDisksLastObservedAt: Date.now(),
+              };
+              if (nextDisks.length > 0 || replaceEmpty) {
+                updates.nodeDisks = nextDisks;
+              }
+              return updates;
+            });
+          };
+          for await (const msg of storageAdminClient.watchNodeDisks(
+            { nodeName: "" },
+            { signal: controller.signal }
+          )) {
+            if (
+              controller.signal.aborted ||
+              get().sessionEpoch !== startEpoch ||
+              get().authRequired
+            ) {
+              break;
+            }
+            if (msg.eventType === WatchEventType.SNAPSHOT) {
+              sawSnapshotFrame = true;
+              if (pendingDisks === null) {
+                pendingDisks = [];
+              }
+              if (!msg.disk && !msg.stableId) {
+                flushPendingSnapshot(true);
+                continue;
+              }
+              if (msg.disk) {
+                const incoming = msg.disk;
+                const idx = pendingDisks.findIndex((d) => sameNodeDisk(d, incoming));
+                if (idx >= 0) {
+                  pendingDisks[idx] = incoming;
+                } else {
+                  pendingDisks.push(incoming);
+                }
+              }
+              continue;
+            }
+            if (pendingDisks !== null) {
+              flushPendingSnapshot(sawSnapshotFrame);
+            }
+            set((state) => {
+              if (state.sessionEpoch !== startEpoch || state.authRequired) {
+                return state;
+              }
+              let nextDisks = state.nodeDisks;
+              if (msg.eventType === WatchEventType.UPSERT && msg.disk) {
+                const incoming = msg.disk;
+                const exists = nextDisks.some((d) => sameNodeDisk(d, incoming));
+                nextDisks = exists
+                  ? nextDisks.map((d) => (sameNodeDisk(d, incoming) ? incoming : d))
+                  : [...nextDisks, incoming];
+              } else if (msg.eventType === WatchEventType.DELETE && msg.nodeName && msg.stableId) {
+                nextDisks = nextDisks.filter(
+                  (d) =>
+                    !(
+                      d.nodeName === msg.nodeName &&
+                      (d.stableId === msg.stableId || d.devPath === msg.stableId)
+                    )
+                );
+              }
+              return {
+                nodeDisks: nextDisks,
+                nodeDisksLoaded: true,
+                nodeDisksError: null,
+                nodeDisksLastObservedAt: Date.now(),
+              };
+            });
           }
         } catch {
           if (controller.signal.aborted) break;
@@ -883,6 +1098,7 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
     void runWorkloadStream();
     void runImageStream();
     void runStorageBackendStream();
+    void runNodeDiskStream();
     void runActivityStream();
 
     return () => {

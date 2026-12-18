@@ -48,6 +48,17 @@ interface Phase5MockState {
     beforeFulfill?: () => Promise<void>;
     mutateState?: () => void;
   }>;
+  nodeDisks: Array<Record<string, unknown>>;
+  listNodeDisksCalls: Array<Record<string, unknown>>;
+  listNodeDisksMutateQueue: Array<() => void>;
+  provisionNodeDiskCalls: Array<Record<string, unknown>>;
+  failNextProvisionDiskMessage: string;
+  failProvisionDiskOnDevPath: string;
+  watchNodeDisksScriptQueue: Array<{
+    frames: Array<Record<string, unknown>>;
+    beforeFulfill?: () => Promise<void>;
+    mutateState?: () => void;
+  }>;
   activities: Array<Record<string, unknown>>;
   lastCommitPayload: Record<string, unknown> | null;
   lastValidatePayload: Record<string, unknown> | null;
@@ -243,6 +254,74 @@ function createPhase5State(): Phase5MockState {
     deleteStoragePoolCalls: [],
     setDefaultStoragePoolCalls: [],
     watchStorageBackendsScriptQueue: [],
+    nodeDisks: [
+      {
+        nodeName: "ark-node-01",
+        devPath: "/dev/sda",
+        stableId: "/dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_ARK-DISK-01",
+        wwn: "",
+        serial: "ARK-DISK-01",
+        model: "QEMU HARDDISK",
+        sizeBytes: "34359738368",
+        rotational: false,
+        transport: 5,
+        partitionCount: 4,
+        filesystem: "",
+        mountpoint: "",
+        classification: 1,
+        claimedBy: "Talos",
+        claimPhase: 1,
+        busPath: "pci-0000:00:05.0-scsi-0:0:0:0",
+        observedAt: new Date().toISOString(),
+        reportGeneration: "1",
+      },
+      {
+        nodeName: "ark-node-01",
+        devPath: "/dev/sdb",
+        stableId: "/dev/disk/by-id/wwn-0x5000c500a1b2c3d4",
+        wwn: "naa.5000c500a1b2c3d4",
+        serial: "ARK-DISK-02",
+        model: "NVMe / SCSI",
+        sizeBytes: "53687091200",
+        rotational: false,
+        transport: 1,
+        partitionCount: 0,
+        filesystem: "",
+        mountpoint: "",
+        classification: 4,
+        claimedBy: "",
+        claimPhase: 1,
+        busPath: "pci-0000:00:05.0-scsi-0:0:0:1",
+        observedAt: new Date().toISOString(),
+        reportGeneration: "1",
+      },
+      {
+        nodeName: "ark-node-01",
+        devPath: "/dev/sdc",
+        stableId: "/dev/disk/by-id/wwn-0x5000c500a1b2c3d5",
+        wwn: "naa.5000c500a1b2c3d5",
+        serial: "ARK-DISK-03",
+        model: "QEMU HARDDISK",
+        sizeBytes: "107374182400",
+        rotational: false,
+        transport: 5,
+        partitionCount: 1,
+        filesystem: "xfs",
+        mountpoint: "/var/mnt/longhorn",
+        classification: 3,
+        claimedBy: "Longhorn",
+        claimPhase: 4,
+        busPath: "pci-0000:00:05.0-scsi-0:0:0:2",
+        observedAt: new Date().toISOString(),
+        reportGeneration: "1",
+      },
+    ],
+    listNodeDisksCalls: [],
+    listNodeDisksMutateQueue: [],
+    provisionNodeDiskCalls: [],
+    failNextProvisionDiskMessage: "",
+    failProvisionDiskOnDevPath: "",
+    watchNodeDisksScriptQueue: [],
     watchImagesScriptQueue: [],
     validateCalls: 0,
     commitCalls: 0,
@@ -1317,6 +1396,163 @@ async function mountPhase5Mocks(browser: Browser, state: Phase5MockState) {
       });
       return;
     }
+    if (url.endsWith("StorageAdminService/ListNodeDisks")) {
+      state.listNodeDisksCalls.push(body);
+      const reqNode = String(body.nodeName ?? "").trim();
+      if (reqNode && state.listNodeDisksMutateQueue.length > 0) {
+        const mutate = state.listNodeDisksMutateQueue.shift();
+        mutate?.();
+      }
+      const disks = reqNode
+        ? state.nodeDisks.filter((d) => String(d.nodeName ?? "") === reqNode)
+        : state.nodeDisks;
+      await ok({
+        disks,
+        talosInClusterApiAvailable: state.talosInClusterApiAvailable,
+        singleNodeCluster: state.singleNodeCluster,
+      });
+      return;
+    }
+    if (url.endsWith("StorageAdminService/WatchNodeDisks")) {
+      const nextScript = state.watchNodeDisksScriptQueue.shift();
+      if (nextScript) {
+        if (nextScript.beforeFulfill) {
+          await nextScript.beforeFulfill();
+        }
+        if (nextScript.mutateState) {
+          nextScript.mutateState();
+        }
+        const parts = [
+          ...nextScript.frames.map((frame) => encodeConnectFrame(frame)),
+          encodeConnectEndFrame(),
+        ];
+        try {
+          await route.fulfill({
+            status: 200,
+            headers: CORS_HEADERS,
+            contentType: "application/connect+json",
+            body: Buffer.concat(parts),
+          });
+        } catch {
+        }
+        return;
+      }
+      try {
+        await route.fulfill({
+          status: 200,
+          headers: CORS_HEADERS,
+          contentType: "application/connect+json",
+          body: encodeConnectEndFrame(),
+        });
+      } catch {
+      }
+      return;
+    }
+    if (url.endsWith("StorageAdminService/ProvisionNodeDisk")) {
+      state.provisionNodeDiskCalls.push(body);
+      const devPath = String(body.devPath ?? "");
+      if (
+        state.failNextProvisionDiskMessage &&
+        (!state.failProvisionDiskOnDevPath || state.failProvisionDiskOnDevPath === devPath)
+      ) {
+        const failMsg = state.failNextProvisionDiskMessage;
+        state.failNextProvisionDiskMessage = "";
+        state.failProvisionDiskOnDevPath = "";
+        await route.fulfill({
+          status: 400,
+          headers: CORS_HEADERS,
+          contentType: "application/json",
+          body: JSON.stringify({ code: "failed_precondition", message: failMsg }),
+        });
+        return;
+      }
+      const nodeName = String(body.nodeName ?? "");
+      const stableId = String(body.stableId ?? "");
+      const poolName = String(body.poolName ?? "longhorn-rwx");
+      const setDef = Boolean(body.setDefault);
+      const rawTarget = body.target;
+      const targetNum =
+        typeof rawTarget === "number"
+          ? rawTarget
+          : String(rawTarget).includes("LOCAL_PATH")
+            ? 1
+            : String(rawTarget).includes("ROOK_CEPH")
+              ? 3
+              : 2;
+      const ownerLabel =
+        targetNum === 1 ? "Local-Path" : targetNum === 3 ? "Rook-Ceph" : "Longhorn";
+      const backendId =
+        targetNum === 1 ? "local-path" : targetNum === 3 ? "rook-ceph" : "longhorn";
+      const csiDriver =
+        targetNum === 1
+          ? "rancher.io/local-path"
+          : targetNum === 3
+            ? "rook-ceph.rbd.csi.ceph.com"
+            : "driver.longhorn.io";
+      const talosApplied = state.talosInClusterApiAvailable || targetNum === 3;
+      const disk = state.nodeDisks.find(
+        (d) => String(d.nodeName ?? "") === nodeName && String(d.stableId ?? "") === stableId
+      );
+      if (disk) {
+        disk.classification = targetNum === 3 ? 2 : 3;
+        disk.claimedBy = ownerLabel;
+        disk.claimPhase = talosApplied ? 4 : 2;
+        if (targetNum !== 3 && talosApplied) {
+          disk.mountpoint = "/var/mnt/ark-provisioned";
+        }
+      }
+      let pool = state.storagePools.find((p) => p.name === poolName);
+      if (!pool) {
+        if (setDef && !state.keepDefaultPoolReconciling) {
+          for (const p of state.storagePools) {
+            p.defaultPool = false;
+          }
+        }
+        pool = {
+          name: poolName,
+          csiDriver,
+          totalBytes: String(disk?.sizeBytes ?? "53687091200"),
+          usedBytes: "0",
+          supportsRwx: targetNum === 2,
+          defaultPool: setDef && !state.keepDefaultPoolReconciling,
+          backendId,
+          boundPvcCount: 0,
+          reclaimPolicy: "Retain",
+          volumeBindingMode: "WaitForFirstConsumer",
+          parameters: {},
+          draining: false,
+        };
+        state.storagePools.push(pool);
+      } else if (setDef && !state.keepDefaultPoolReconciling) {
+        for (const p of state.storagePools) {
+          p.defaultPool = p.name === poolName;
+        }
+      }
+      const backend = state.storageBackends.find((b) => b.id === backendId);
+      if (backend) {
+        backend.enabled = true;
+        backend.status = 3;
+        backend.statusDetail = "Active";
+      }
+      await ok({
+        disk,
+        backend,
+        pool,
+        talosPatchApplied: talosApplied,
+        guidedTalosPatchYaml: talosApplied
+          ? ""
+          : `apiVersion: v1alpha1\nkind: UserVolumeConfig\nname: ark-guided\nprovisioning:\n  diskSelector:\n    match: 'disk.wwid == "${String(disk?.wwn ?? "naa.5000")}"'`,
+        guidedTalosctlCommand: talosApplied
+          ? ""
+          : `talosctl -n 192.168.10.11 patch mc --patch-file /tmp/ark-user-vol.yaml`,
+        receipt: {
+          revision: { id: state.headRev, committedAt: new Date().toISOString() },
+          timing: { preflightUs: 19, dryRunMs: 3, reconcileMs: 6 },
+          activityId: `act-disk-${Date.now()}`,
+        },
+      });
+      return;
+    }
     if (url.endsWith("StorageService/ListVolumes")) {
       await ok({
         volumes: state.volumes.filter((v) => String(v.tenantId || "prod-core") === reqTenant),
@@ -1324,7 +1560,7 @@ async function mountPhase5Mocks(browser: Browser, state: Phase5MockState) {
       return;
     }
     if (url.endsWith("NodeService/ListNodes")) {
-      await ok({ nodes: state.nodes, singleNodeCluster: true });
+      await ok({ nodes: state.nodes, singleNodeCluster: state.singleNodeCluster });
       return;
     }
     if (url.endsWith("NodeService/PlanNodeUpgrade")) {
@@ -5514,5 +5750,584 @@ describe("Phase 6 Glance Image Catalog UI E2E", () => {
     await volDrawer.getByLabel("Volume Name").fill("vol-when-no-pools");
     await volDrawer.getByLabel("Volume Name").blur();
     expect(reconState.validateCalls).toBe(valBeforeEmptyBlur);
+  });
+
+  test("preserves reconciling default pool on incomplete WatchStorageBackends SNAPSHOT EOF while honoring explicit empty SNAPSHOT sentinel", async ({
+    app,
+    screen,
+    browser,
+  }) => {
+    const state = createPhase5State();
+    state.keepDefaultPoolReconciling = true;
+    state.storagePools.push({
+      name: "nfs-nas",
+      csiDriver: "nfs.csi.k8s.io",
+      totalBytes: "549755813888",
+      usedBytes: "0",
+      defaultPool: false,
+      supportsRwx: true,
+      backendId: "csi-driver-nfs",
+      boundPvcCount: 0,
+      reclaimPolicy: "Retain",
+      volumeBindingMode: "Immediate",
+      parameters: {},
+      draining: false,
+    });
+    let releaseIncomplete!: () => void;
+    const incompleteGate = new Promise<void>((resolve) => {
+      releaseIncomplete = resolve;
+    });
+    let releaseEmptySentinel!: () => void;
+    const emptySentinelGate = new Promise<void>((resolve) => {
+      releaseEmptySentinel = resolve;
+    });
+    state.watchStorageBackendsScriptQueue.push(
+      {
+        beforeFulfill: () => incompleteGate,
+        frames: [{ eventType: 1, pool: state.storagePools[0] }],
+      },
+      {
+        beforeFulfill: () => emptySentinelGate,
+        mutateState: () => {
+          state.storagePools = [];
+          state.storageBackends = [];
+        },
+        frames: [{ eventType: 1 }],
+      }
+    );
+    await mountPhase5Mocks(browser, state);
+    await app.open("/");
+    await screen.getByRole("button", /^Storage/).tap();
+    await screen.getByTestId("storage-tab-backends").tap();
+
+    await screen.getByTestId("set-default-pool-nfs-nas").tap();
+    const modal = screen.getByTestId("set-default-confirm-modal");
+    await modal.waitFor();
+    await modal.getByTestId("confirm-set-default-btn").tap();
+    await modal.waitFor({ state: "hidden" });
+    await expect(screen.getByTestId("pool-reconciling-nfs-nas")).toBeVisible();
+
+    releaseIncomplete();
+    await expect(screen.getByTestId("storage-pool-card-nfs-nas")).toBeVisible();
+    await expect(screen.getByTestId("pool-reconciling-nfs-nas")).toBeVisible();
+
+    releaseEmptySentinel();
+    await screen.getByText("No CSI backend telemetry available yet.").waitFor({ timeout: 8000 });
+    await expect(screen.getByTestId("pool-reconciling-nfs-nas")).toHaveCount(0);
+    await expect(screen.getByTestId("storage-pool-card-nfs-nas")).toHaveCount(0);
+  });
+
+  test("enforces Stage 2 Node Disks eligibility locks, node-switch reset, ack invalidation, Rook-Ceph mode, and HA replica notices", async ({
+    app,
+    screen,
+    browser,
+  }) => {
+    const state = createPhase5State();
+    state.singleNodeCluster = false;
+    const freshTs = new Date().toISOString();
+    const staleTs = new Date(Date.now() - 300_000).toISOString();
+    state.nodes = [
+      {
+        name: "ark-node-01",
+        internalIp: "192.168.10.11",
+        roles: [1, 2, 3, 4],
+        talosVersion: "v1.9.5",
+        kubernetesVersion: "v1.32.3",
+        kubevirtVersion: "v1.4.0",
+        activeSlot: "A",
+        ready: true,
+        cpuCores: 64,
+        cpuUsagePercent: 18,
+        memoryTotalMib: "131072",
+        memoryUsedMib: "32768",
+        runningWorkloadCount: 2,
+      },
+      {
+        name: "ark-node-02",
+        internalIp: "192.168.10.12",
+        roles: [2, 3],
+        talosVersion: "v1.9.5",
+        kubernetesVersion: "v1.32.3",
+        kubevirtVersion: "v1.4.0",
+        activeSlot: "A",
+        ready: true,
+        cpuCores: 64,
+        cpuUsagePercent: 10,
+        memoryTotalMib: "131072",
+        memoryUsedMib: "16384",
+        runningWorkloadCount: 0,
+      },
+      {
+        name: "ark-node-03",
+        internalIp: "192.168.10.13",
+        roles: [2, 3],
+        talosVersion: "v1.9.5",
+        kubernetesVersion: "v1.32.3",
+        kubevirtVersion: "v1.4.0",
+        activeSlot: "A",
+        ready: true,
+        cpuCores: 64,
+        cpuUsagePercent: 12,
+        memoryTotalMib: "131072",
+        memoryUsedMib: "16384",
+        runningWorkloadCount: 0,
+      },
+    ];
+    state.nodeDisks = [
+      {
+        nodeName: "ark-node-01",
+        devPath: "/dev/sda",
+        stableId: "/dev/disk/by-id/scsi-0QEMU_ARK-OS-01",
+        serial: "ARK-OS-01",
+        model: "QEMU HARDDISK",
+        sizeBytes: "34359738368",
+        transport: 5,
+        partitionCount: 4,
+        filesystem: "",
+        mountpoint: "",
+        classification: 1,
+        claimedBy: "Talos",
+        claimPhase: 1,
+        observedAt: freshTs,
+        reportGeneration: "1",
+      },
+      {
+        nodeName: "ark-node-01",
+        devPath: "/dev/sdb",
+        stableId: "/dev/disk/by-id/wwn-0x5000c500a1b2c3d4",
+        wwn: "naa.5000c500a1b2c3d4",
+        serial: "ARK-FREE-02",
+        model: "NVMe SSD",
+        sizeBytes: "53687091200",
+        transport: 1,
+        partitionCount: 0,
+        filesystem: "",
+        mountpoint: "",
+        classification: 4,
+        claimedBy: "",
+        claimPhase: 1,
+        busPath: "pci-0000:00:05.0-scsi-0:0:0:1",
+        observedAt: freshTs,
+        reportGeneration: "1",
+      },
+      {
+        nodeName: "ark-node-01",
+        devPath: "/dev/sdc",
+        stableId: "/dev/disk/by-id/wwn-0x5000c500a1b2c3d5",
+        model: "QEMU HARDDISK",
+        sizeBytes: "107374182400",
+        transport: 5,
+        partitionCount: 1,
+        filesystem: "xfs",
+        mountpoint: "/var/mnt/longhorn",
+        classification: 3,
+        claimedBy: "Longhorn",
+        claimPhase: 4,
+        observedAt: freshTs,
+        reportGeneration: "1",
+      },
+      {
+        nodeName: "ark-node-01",
+        devPath: "/dev/sdd",
+        stableId: "/dev/disk/by-id/wwn-0x5000c500a1b2c3d6",
+        model: "QEMU HARDDISK",
+        sizeBytes: "53687091200",
+        transport: 5,
+        partitionCount: 1,
+        filesystem: "ext4",
+        mountpoint: "/var/mnt/other",
+        classification: 2,
+        claimedBy: "External",
+        claimPhase: 4,
+        observedAt: freshTs,
+        reportGeneration: "1",
+      },
+      {
+        nodeName: "ark-node-01",
+        devPath: "/dev/sde",
+        stableId: "",
+        model: "NoSerial",
+        sizeBytes: "53687091200",
+        transport: 5,
+        partitionCount: 0,
+        classification: 4,
+        claimPhase: 1,
+        busPath: "pci-0000:00:05.0-scsi-0:0:0:4",
+        observedAt: freshTs,
+        reportGeneration: "1",
+      },
+      {
+        nodeName: "ark-node-01",
+        devPath: "/dev/sdf",
+        stableId: "/dev/disk/by-path/pci-0000:00:05.0-scsi-0:0:0:5",
+        model: "ByPathOnly",
+        sizeBytes: "53687091200",
+        transport: 5,
+        partitionCount: 0,
+        classification: 4,
+        claimPhase: 1,
+        observedAt: freshTs,
+        reportGeneration: "1",
+      },
+      {
+        nodeName: "ark-node-01",
+        devPath: "/dev/sdg",
+        stableId: "/dev/disk/by-id/scsi-DUP-SERIAL",
+        model: "DupDiskA",
+        sizeBytes: "53687091200",
+        transport: 5,
+        partitionCount: 0,
+        classification: 4,
+        claimPhase: 1,
+        observedAt: freshTs,
+        reportGeneration: "1",
+      },
+      {
+        nodeName: "ark-node-01",
+        devPath: "/dev/sdh",
+        stableId: "/dev/disk/by-id/scsi-DUP-SERIAL",
+        model: "DupDiskB",
+        sizeBytes: "53687091200",
+        transport: 5,
+        partitionCount: 0,
+        classification: 4,
+        claimPhase: 1,
+        observedAt: freshTs,
+        reportGeneration: "1",
+      },
+      {
+        nodeName: "ark-node-01",
+        devPath: "/dev/sdi",
+        stableId: "/dev/disk/by-id/wwn-0x5000c500a1b2c3d9",
+        model: "StaleDisk",
+        sizeBytes: "53687091200",
+        transport: 5,
+        partitionCount: 0,
+        classification: 4,
+        claimPhase: 1,
+        observedAt: staleTs,
+        reportGeneration: "1",
+      },
+      {
+        nodeName: "ark-node-02",
+        devPath: "/dev/sda",
+        stableId: "/dev/disk/by-id/wwn-0x5000c500a1b2c3e1",
+        model: "SoleDisk",
+        sizeBytes: "107374182400",
+        transport: 1,
+        partitionCount: 0,
+        classification: 4,
+        claimPhase: 1,
+        observedAt: freshTs,
+        reportGeneration: "1",
+      },
+      {
+        nodeName: "ark-node-03",
+        devPath: "/dev/sda",
+        stableId: "/dev/disk/by-id/scsi-OS-03",
+        model: "OS",
+        sizeBytes: "34359738368",
+        transport: 5,
+        partitionCount: 4,
+        classification: 1,
+        claimedBy: "Talos",
+        claimPhase: 1,
+        observedAt: freshTs,
+        reportGeneration: "1",
+      },
+      {
+        nodeName: "ark-node-03",
+        devPath: "/dev/sdb",
+        stableId: "/dev/disk/by-id/wwn-0x5000c500a1b2c3f1",
+        model: "Node3Free",
+        sizeBytes: "53687091200",
+        transport: 1,
+        partitionCount: 0,
+        classification: 4,
+        claimPhase: 1,
+        observedAt: freshTs,
+        reportGeneration: "1",
+      },
+    ];
+    await mountPhase5Mocks(browser, state);
+    await app.open("/");
+
+    await screen.getByRole("button", /^Storage/).tap();
+    await screen.getByTestId("storage-tab-disks").tap();
+    const panel = screen.getByTestId("storage-node-disks-panel");
+    await panel.waitFor();
+
+    await expect(panel.getByTestId("node-disks-replica-badge")).toContainText(
+      "HA 3 replicas eligible (3 nodes)"
+    );
+    await expect(panel.getByTestId("disk-selection-summary")).toContainText(
+      "Select a free raw disk to continue"
+    );
+
+    for (const lockedDev of [
+      "_dev_sda",
+      "_dev_sdc",
+      "_dev_sdd",
+      "_dev_sde",
+      "_dev_sdf",
+      "_dev_sdg",
+      "_dev_sdh",
+      "_dev_sdi",
+    ]) {
+      await expect(panel.getByTestId(`select-disk-${lockedDev}`)).toHaveCount(0);
+      await expect(panel.getByTestId(`locked-disk-${lockedDev}`)).toBeVisible();
+    }
+
+    const freeCheckbox = panel.getByTestId("select-disk-_dev_sdb");
+    await expect(freeCheckbox).not.toBeChecked();
+    await freeCheckbox.check();
+    await expect(panel.getByTestId("disk-selection-summary")).toContainText("1 selected");
+    await expect(panel.getByTestId("disk-mount-preview")).toContainText("/var/mnt/ark-");
+
+    const ack = panel.getByTestId("disk-preflight-ack");
+    await ack.check();
+    await expect(panel.getByTestId("run-disk-preflight-btn")).toBeEnabled();
+
+    await panel.getByTestId("disk-mode-ceph-btn").tap();
+    await expect(panel.getByTestId("disk-mount-target-select")).toHaveCount(0);
+    await expect(panel.getByTestId("disk-mount-preview")).toHaveCount(0);
+    await expect(ack).not.toBeChecked();
+    await expect(panel.getByTestId("disk-target-pool-input")).toHaveValue("ceph-nvme-block");
+
+    await ack.check();
+    await panel.getByTestId("disk-target-pool-input").fill("local-path");
+    await expect(ack).not.toBeChecked();
+    await expect(panel).toContainText("belongs to a different storage backend");
+    await ack.check();
+    await expect(panel.getByTestId("run-disk-preflight-btn")).toBeDisabled();
+
+    await panel.getByTestId("disk-target-pool-input").fill("ceph-tier0");
+    await expect(ack).not.toBeChecked();
+
+    await panel.getByTestId("node-disk-selector").selectOption("ark-node-02");
+    await expect(panel.getByTestId("select-disk-_dev_sda")).toHaveCount(0);
+    await expect(panel.getByTestId("locked-disk-_dev_sda")).toBeVisible();
+    await expect(panel.getByTestId("disk-selection-summary")).toContainText(
+      "Select a free raw disk to continue"
+    );
+
+    await panel.getByTestId("node-disk-selector").selectOption("ark-node-03");
+    await expect(panel.getByTestId("select-disk-_dev_sdb")).not.toBeChecked();
+  });
+
+  test("runs read-only pre-flight verification, blocks swapped disk identity, and provisions Talos auto-patch, guided talosctl, and Rook-Ceph OSD with live WatchNodeDisks", async ({
+    app,
+    screen,
+    browser,
+  }) => {
+    const state = createPhase5State();
+    state.talosInClusterApiAvailable = true;
+    const freshTs = new Date().toISOString();
+    state.nodeDisks.push({
+      nodeName: "ark-node-01",
+      devPath: "/dev/sdd",
+      stableId: "/dev/disk/by-id/wwn-0x5000c500a1b2c3d9",
+      wwn: "naa.5000c500a1b2c3d9",
+      serial: "ARK-DISK-04",
+      model: "NVMe Secondary",
+      sizeBytes: "85899345920",
+      transport: 1,
+      partitionCount: 0,
+      filesystem: "",
+      mountpoint: "",
+      classification: 4,
+      claimedBy: "",
+      claimPhase: 1,
+      busPath: "pci-0000:00:05.0-scsi-0:0:0:3",
+      observedAt: freshTs,
+      reportGeneration: "1",
+    });
+    state.listNodeDisksMutateQueue.push(() => {
+      const target = state.nodeDisks.find((d) => d.devPath === "/dev/sdb");
+      if (target) {
+        target.sizeBytes = "64424509440";
+      }
+    });
+    let releaseIncompleteDiskStream!: () => void;
+    const incompleteDiskGate = new Promise<void>((resolve) => {
+      releaseIncompleteDiskStream = resolve;
+    });
+    let releaseDiskUpsert!: () => void;
+    const diskUpsertGate = new Promise<void>((resolve) => {
+      releaseDiskUpsert = resolve;
+    });
+    state.watchNodeDisksScriptQueue.push(
+      {
+        beforeFulfill: () => incompleteDiskGate,
+        frames: [{ eventType: 1, disk: state.nodeDisks[0] }],
+      },
+      {
+        beforeFulfill: () => diskUpsertGate,
+        frames: [
+          {
+            eventType: 2,
+            disk: {
+              ...state.nodeDisks[3],
+              claimPhase: 4,
+              claimedBy: "Rook-Ceph",
+              classification: 2,
+            },
+          },
+        ],
+      }
+    );
+    await mountPhase5Mocks(browser, state);
+    await app.open("/");
+    await screen.getByRole("button", /^Storage/).tap();
+    await screen.getByTestId("storage-tab-disks").tap();
+    const panel = screen.getByTestId("storage-node-disks-panel");
+    await expect(panel.getByTestId("node-disks-replica-badge")).toContainText(
+      "Single-node lab · 1 replica"
+    );
+
+    releaseIncompleteDiskStream();
+    await expect(panel.getByTestId("select-disk-_dev_sdb")).toBeVisible();
+
+    await panel.getByTestId("select-disk-_dev_sdb").check();
+    await panel.getByTestId("disk-preflight-ack").check();
+    const listBefore = state.listNodeDisksCalls.length;
+    await panel.getByTestId("run-disk-preflight-btn").tap();
+    await expect(panel.getByTestId("disk-preflight-error")).toContainText("DISK_SIZE_MISMATCH");
+    expect(state.listNodeDisksCalls.length).toBeGreaterThan(listBefore);
+    expect(state.provisionNodeDiskCalls.length).toBe(0);
+
+    await panel.getByTestId("select-disk-_dev_sdb").check();
+    await panel.getByTestId("disk-preflight-ack").check();
+    await panel.getByTestId("run-disk-preflight-btn").tap();
+    await expect(panel.getByTestId("disk-preflight-passed")).toBeVisible();
+    expect(state.provisionNodeDiskCalls.length).toBe(0);
+
+    await panel.getByTestId("open-disk-confirm-btn").tap();
+    const modal = screen.getByTestId("provision-disk-confirm-modal");
+    await modal.waitFor();
+    await expect(modal.getByRole("button", { name: "Cancel" })).toBeFocused();
+    await modal.getByTestId("confirm-provision-disk-btn").tap();
+    await modal.waitFor({ state: "hidden" });
+
+    expect(state.provisionNodeDiskCalls.length).toBe(1);
+    expect(state.provisionNodeDiskCalls[0].stableId).toBe(
+      "/dev/disk/by-id/wwn-0x5000c500a1b2c3d4"
+    );
+    expect(String(state.provisionNodeDiskCalls[0].expectedSizeBytes)).toBe("64424509440");
+    await expect(panel.getByTestId("select-disk-_dev_sdb")).toHaveCount(0);
+    await expect(panel.getByTestId("locked-disk-_dev_sdb")).toBeVisible();
+
+    state.talosInClusterApiAvailable = false;
+    await panel.getByTestId("disk-mode-mount-btn").tap();
+    await panel.getByTestId("disk-mount-target-select").selectOption({ index: 1 });
+    await panel.getByTestId("select-disk-_dev_sdd").check();
+    await panel.getByTestId("disk-preflight-ack").check();
+    await panel.getByTestId("run-disk-preflight-btn").tap();
+    await expect(panel.getByTestId("talos-guided-notice")).toBeVisible();
+    await panel.getByTestId("open-disk-confirm-btn").tap();
+    await modal.waitFor();
+    await modal.getByTestId("confirm-provision-disk-btn").tap();
+    await modal.waitFor({ state: "hidden" });
+    await expect(panel.getByTestId("guided-talos-patch-panel")).toContainText("talosctl");
+
+    const guidedIdx = state.nodeDisks.findIndex((d) => d.devPath === "/dev/sdd");
+    state.nodeDisks[guidedIdx] = {
+      ...state.nodeDisks[guidedIdx],
+      classification: 4,
+      claimedBy: "",
+      claimPhase: 1,
+      mountpoint: "",
+    };
+    state.nodeDisks.push({
+      nodeName: "ark-node-01",
+      devPath: "/dev/sde",
+      stableId: "/dev/disk/by-id/wwn-0x5000c500a1b2c3da",
+      wwn: "naa.5000c500a1b2c3da",
+      serial: "ARK-DISK-05",
+      model: "NVMe OSD",
+      sizeBytes: "85899345920",
+      transport: 1,
+      partitionCount: 0,
+      filesystem: "",
+      mountpoint: "",
+      classification: 4,
+      claimedBy: "",
+      claimPhase: 1,
+      observedAt: new Date().toISOString(),
+      reportGeneration: "2",
+    });
+    await panel.getByTestId("refresh-node-disks-btn").tap();
+    await panel.getByTestId("disk-mode-ceph-btn").tap();
+    await panel.getByTestId("select-disk-_dev_sde").check();
+    await panel.getByTestId("disk-preflight-ack").check();
+    await panel.getByTestId("run-disk-preflight-btn").tap();
+    await panel.getByTestId("open-disk-confirm-btn").tap();
+    await modal.waitFor();
+    await modal.getByTestId("confirm-provision-disk-btn").tap();
+    await modal.waitFor({ state: "hidden" });
+    const lastCall = state.provisionNodeDiskCalls[state.provisionNodeDiskCalls.length - 1];
+    expect(lastCall.stableId).toBe("/dev/disk/by-id/wwn-0x5000c500a1b2c3da");
+    expect(lastCall.target).toBe("HCI_PROVISION_TARGET_ROOK_CEPH");
+    expect(String(lastCall.expectedSizeBytes)).toBe("85899345920");
+
+    releaseDiskUpsert();
+    await expect(panel.getByTestId("node-disk-row-_dev_sdd")).toContainText("Rook-Ceph");
+  });
+
+  test("handles multi-disk partial failure without auto-reformat and sanitizes untrusted ProvisionNodeDisk errors", async ({
+    app,
+    screen,
+    browser,
+  }) => {
+    const state = createPhase5State();
+    const freshTs = new Date().toISOString();
+    state.nodeDisks.push({
+      nodeName: "ark-node-01",
+      devPath: "/dev/sdd",
+      stableId: "/dev/disk/by-id/wwn-0x5000c500a1b2c3dd",
+      wwn: "naa.5000c500a1b2c3dd",
+      serial: "ARK-DISK-04",
+      model: "NVMe Extra",
+      sizeBytes: "64424509440",
+      transport: 1,
+      partitionCount: 0,
+      filesystem: "",
+      mountpoint: "",
+      classification: 4,
+      claimedBy: "",
+      claimPhase: 1,
+      observedAt: freshTs,
+      reportGeneration: "1",
+    });
+    state.failProvisionDiskOnDevPath = "/dev/sdd";
+    state.failNextProvisionDiskMessage =
+      "DISK_IDENTITY_CHANGED internal secret=token-leak /etc/talos/machineconfig";
+    await mountPhase5Mocks(browser, state);
+    await app.open("/");
+    await screen.getByRole("button", /^Storage/).tap();
+    await screen.getByTestId("storage-tab-disks").tap();
+    const panel = screen.getByTestId("storage-node-disks-panel");
+
+    await panel.getByTestId("select-disk-_dev_sdb").check();
+    await panel.getByTestId("select-disk-_dev_sdd").check();
+    await panel.getByTestId("disk-preflight-ack").check();
+    await panel.getByTestId("run-disk-preflight-btn").tap();
+    await expect(panel.getByTestId("disk-preflight-passed")).toContainText("2 disks");
+
+    await panel.getByTestId("open-disk-confirm-btn").tap();
+    const modal = screen.getByTestId("provision-disk-confirm-modal");
+    await modal.waitFor();
+    await modal.getByTestId("confirm-provision-disk-btn").tap();
+    await modal.waitFor({ state: "hidden" });
+
+    const alert = panel.getByTestId("disk-partial-failure-alert");
+    await expect(alert).toBeVisible();
+    await expect(alert).toContainText("DISK_IDENTITY_CHANGED");
+    await expect(alert).toContainText("/dev/sdb");
+    await expect(alert).not.toContainText("token-leak");
+    await expect(alert).not.toContainText("machineconfig");
+    await expect(panel.getByTestId("select-disk-_dev_sdb")).toHaveCount(0);
+    await expect(panel.getByTestId("locked-disk-_dev_sdb")).toBeVisible();
+    expect(state.provisionNodeDiskCalls.length).toBe(2);
   });
 });
