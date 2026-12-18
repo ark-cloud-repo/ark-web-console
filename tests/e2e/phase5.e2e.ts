@@ -38,6 +38,11 @@ interface Phase5MockState {
   uploadChunks: Array<Record<string, unknown>>;
   abortedUploads: string[];
   createWorkloadCalls: Array<Record<string, unknown>>;
+  delayNextInitUploadMs: number;
+  failNextInitUploadMessage: string;
+  nextUploadImageSeq: number;
+  initStartedCount: number;
+  abortReturnsStaleMessage: string;
   delayNextUploadChunkMs: number;
   delayNextAbortUploadMs: number;
   failNextAbortUploadMessage: string;
@@ -93,6 +98,11 @@ function createPhase5State(): Phase5MockState {
     uploadChunks: [],
     abortedUploads: [],
     createWorkloadCalls: [],
+    delayNextInitUploadMs: 0,
+    failNextInitUploadMessage: "",
+    nextUploadImageSeq: 0,
+    initStartedCount: 0,
+    abortReturnsStaleMessage: "",
     delayNextUploadChunkMs: 0,
     delayNextAbortUploadMs: 0,
     failNextAbortUploadMessage: "",
@@ -639,7 +649,24 @@ async function mountPhase5Mocks(browser: Browser, state: Phase5MockState) {
       return;
     }
     if (url.endsWith("ImageService/InitImageUpload")) {
-      const id = `img-up-${state.images.length + 1}`;
+      state.initStartedCount += 1;
+      const id = `img-up-${++state.nextUploadImageSeq}`;
+      const delayMs = state.delayNextInitUploadMs;
+      if (delayMs > 0) {
+        state.delayNextInitUploadMs = 0;
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
+      if (state.failNextInitUploadMessage) {
+        const failMsg = state.failNextInitUploadMessage;
+        state.failNextInitUploadMessage = "";
+        await route.fulfill({
+          status: 503,
+          headers: CORS_HEADERS,
+          contentType: "application/json",
+          body: JSON.stringify({ code: "unavailable", message: failMsg }),
+        });
+        return;
+      }
       const img = {
         id,
         name: String(body.name ?? "uploaded-image"),
@@ -729,13 +756,18 @@ async function mountPhase5Mocks(browser: Browser, state: Phase5MockState) {
       const imgId = String(body.imageId ?? "");
       state.abortedUploads.push(imgId);
       const img = state.images.find((i) => i.id === imgId);
+      const staleOverride = state.abortReturnsStaleMessage;
+      if (staleOverride) {
+        state.abortReturnsStaleMessage = "";
+      }
       if (img) {
         img.status = 5;
         img.progressPct = 0;
         img.statusMessage = String(body.reason ?? "Aborted");
       }
+      const respImg = img && staleOverride ? { ...img, statusMessage: staleOverride } : img;
       await ok({
-        image: img,
+        image: respImg,
         receipt: {
           revision: { id: state.headRev, committedAt: new Date().toISOString() },
           timing: { preflightUs: 10, dryRunMs: 1, reconcileMs: 1 },
@@ -3612,5 +3644,136 @@ describe("Phase 6 Glance Image Repository & Cloud-Init E2E", () => {
 
     await expect(screen.getByTestId("kpi-total-images")).toHaveText("0", { timeout: 8000 });
     await expect(screen.getByTestId("image-row-img-last-1")).not.toBeVisible();
+  });
+
+  test("Parenthesized URL credentials and signature queries never leak into catalog or error DOM", async ({
+    app,
+    screen,
+    browser,
+  }) => {
+    const poisoned = "failed https://user:pass)SECRET@example.org/file?sig=foo)PRIVATE";
+    const localState = createPhase5State();
+    localState.images = [
+      {
+        id: "img-paren-leak",
+        name: "paren-signed-img",
+        osFamily: "Ubuntu 24.04",
+        arch: "amd64",
+        format: 1,
+        sourceType: 2,
+        sourceRef: "https://user:pass)SECRET@example.org/file?sig=foo)PRIVATE",
+        storagePool: "ceph-nvme-block",
+        sizeBytes: "0",
+        virtualDiskGib: "10",
+        minDiskGib: "10",
+        status: 5,
+        progressPct: 0,
+        statusMessage: poisoned,
+        sha256Checksum: "",
+        activeClones: 0,
+      },
+    ];
+    await mountPhase5Mocks(browser, localState);
+
+    await app.open("/");
+    await screen.getByRole("button", /^Images/).tap();
+    await expect(screen.getByTestId("image-row-img-paren-leak")).toBeVisible();
+
+    await screen.getByTestId("open-import-image-btn").tap();
+    const drawer = screen.getByTestId("import-image-drawer");
+    await drawer.getByTestId("import-tab-url").tap();
+    localState.failNextUrlImportMessage = poisoned;
+    await drawer
+      .getByTestId("url-source-input")
+      .fill("https://user:pass)SECRET@example.org/file?sig=foo)PRIVATE");
+    await drawer.getByTestId("url-name-input").fill("paren-fail-img");
+    await drawer.getByTestId("submit-url-import-btn").tap();
+    await expect(drawer.getByTestId("url-error-banner")).toContainText("URL import failed");
+
+    const domDump = await browser.evaluate(() => {
+      const clone = document.body.cloneNode(true) as HTMLElement;
+      clone.querySelectorAll('[data-testid="url-source-input"]').forEach((el) => el.remove());
+      return {
+        text: clone.innerText,
+        html: clone.innerHTML,
+      };
+    });
+    for (const frag of ["pass)SECRET", "SECRET", "foo)PRIVATE", "PRIVATE", "user:pass"]) {
+      expect(domDump.text).not.toContain(frag);
+      expect(domDump.html).not.toContain(frag);
+    }
+  });
+
+  test("Cancelling during delayed InitImageUpload unlocks UI, aborts late token once without catalog overwrite, and reports unverified cleanup on init failure", async ({
+    app,
+    screen,
+    browser,
+  }) => {
+    const localState = createPhase5State();
+    await mountPhase5Mocks(browser, localState);
+
+    await app.open("/");
+    await screen.getByRole("button", /^Images/).tap();
+    await screen.getByTestId("open-import-image-btn").tap();
+
+    const drawer = screen.getByTestId("import-image-drawer");
+    localState.delayNextInitUploadMs = 1500;
+    localState.delayNextAbortUploadMs = 300;
+    localState.abortReturnsStaleMessage = "STALE_ABORT_OVERWRITE";
+    await drawer.getByTestId("upload-file-input").setInputFiles({
+      name: "init-cancel-1.qcow2",
+      mimeType: "application/octet-stream",
+      buffer: Buffer.alloc(5 * 1024 * 1024, 0x41),
+    });
+    await drawer.getByTestId("submit-upload-btn").tap();
+    await expect(drawer.getByTestId("cancel-upload-btn")).toBeVisible();
+    for (let i = 0; i < 200 && localState.initStartedCount < 1; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+    expect(localState.initStartedCount).toBe(1);
+    await drawer.getByTestId("cancel-upload-btn").tap();
+
+    await expect(drawer.getByTestId("submit-upload-btn")).toBeVisible();
+    await expect(drawer.getByTestId("upload-error-banner")).toHaveText("Cancelling upload...");
+
+    localState.delayNextUploadChunkMs = 150;
+    await drawer.getByTestId("upload-file-input").setInputFiles({
+      name: "init-restart-2.qcow2",
+      mimeType: "application/octet-stream",
+      buffer: Buffer.alloc(5 * 1024 * 1024, 0x42),
+    });
+    await drawer.getByTestId("submit-upload-btn").tap();
+    await drawer.waitFor({ state: "hidden" });
+
+    for (let i = 0; i < 200 && localState.abortedUploads.length < 1; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(localState.abortedUploads).toEqual(["img-up-1"]);
+    await expect(screen.getByText("init-restart-2")).toBeVisible();
+    const textAfterRestart = await browser.evaluate(() => document.body.innerText);
+    expect(textAfterRestart).not.toContain("STALE_ABORT_OVERWRITE");
+
+    await screen.getByTestId("open-import-image-btn").tap();
+    localState.delayNextInitUploadMs = 350;
+    localState.failNextInitUploadMessage = "Simulated init transport drop";
+    const beforeFailInitCount = localState.initStartedCount;
+    await drawer.getByTestId("upload-file-input").setInputFiles({
+      name: "init-fail-cancel.qcow2",
+      mimeType: "application/octet-stream",
+      buffer: Buffer.alloc(5 * 1024 * 1024, 0x43),
+    });
+    await drawer.getByTestId("submit-upload-btn").tap();
+    await expect(drawer.getByTestId("cancel-upload-btn")).toBeVisible();
+    for (let i = 0; i < 200 && localState.initStartedCount <= beforeFailInitCount; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+    expect(localState.initStartedCount).toBeGreaterThan(beforeFailInitCount);
+    await drawer.getByTestId("cancel-upload-btn").tap();
+    await expect(drawer.getByTestId("upload-error-banner")).toContainText(
+      "cleanup could not be verified",
+      { timeout: 5000 }
+    );
+    await expect(drawer.getByTestId("upload-error-banner")).not.toContainText("session cleaned up");
   });
 });
