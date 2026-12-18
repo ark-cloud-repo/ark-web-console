@@ -51,7 +51,9 @@ interface Phase5MockState {
   nodeDisks: Array<Record<string, unknown>>;
   listNodeDisksCalls: Array<Record<string, unknown>>;
   listNodeDisksMutateQueue: Array<() => void>;
+  listNodeDisksBeforeFulfillQueue: Array<() => Promise<void>>;
   provisionNodeDiskCalls: Array<Record<string, unknown>>;
+  provisionNodeDiskBeforeFulfillQueue: Array<() => Promise<void>>;
   failNextProvisionDiskMessage: string;
   failProvisionDiskOnDevPath: string;
   watchNodeDisksScriptQueue: Array<{
@@ -318,7 +320,9 @@ function createPhase5State(): Phase5MockState {
     ],
     listNodeDisksCalls: [],
     listNodeDisksMutateQueue: [],
+    listNodeDisksBeforeFulfillQueue: [],
     provisionNodeDiskCalls: [],
+    provisionNodeDiskBeforeFulfillQueue: [],
     failNextProvisionDiskMessage: "",
     failProvisionDiskOnDevPath: "",
     watchNodeDisksScriptQueue: [],
@@ -1398,6 +1402,10 @@ async function mountPhase5Mocks(browser: Browser, state: Phase5MockState) {
     }
     if (url.endsWith("StorageAdminService/ListNodeDisks")) {
       state.listNodeDisksCalls.push(body);
+      const beforeFulfill = state.listNodeDisksBeforeFulfillQueue.shift();
+      if (beforeFulfill) {
+        await beforeFulfill();
+      }
       const reqNode = String(body.nodeName ?? "").trim();
       if (reqNode && state.listNodeDisksMutateQueue.length > 0) {
         const mutate = state.listNodeDisksMutateQueue.shift();
@@ -1450,6 +1458,10 @@ async function mountPhase5Mocks(browser: Browser, state: Phase5MockState) {
     }
     if (url.endsWith("StorageAdminService/ProvisionNodeDisk")) {
       state.provisionNodeDiskCalls.push(body);
+      const beforeFulfill = state.provisionNodeDiskBeforeFulfillQueue.shift();
+      if (beforeFulfill) {
+        await beforeFulfill();
+      }
       const devPath = String(body.devPath ?? "");
       if (
         state.failNextProvisionDiskMessage &&
@@ -6329,5 +6341,319 @@ describe("Phase 6 Glance Image Catalog UI E2E", () => {
     await expect(panel.getByTestId("select-disk-_dev_sdb")).toHaveCount(0);
     await expect(panel.getByTestId("locked-disk-_dev_sdb")).toBeVisible();
     expect(state.provisionNodeDiskCalls.length).toBe(2);
+  });
+
+  test("enforces per-RPC live verification during multi-disk provisioning, preflight cancel/ack guards, strict HW IDs, duplicate snapshot retention, and SHA-256 mount preview", async ({
+    app,
+    screen,
+    browser,
+  }) => {
+    const state = createPhase5State();
+    state.talosInClusterApiAvailable = false;
+    const freshTs = new Date().toISOString();
+    state.storagePools.push({
+      name: "longhorn-rwx",
+      csiDriver: "driver.longhorn.io",
+      totalBytes: "107374182400",
+      usedBytes: "10737418240",
+      supportsRwx: true,
+      defaultPool: false,
+      backendId: "longhorn",
+      boundPvcCount: 0,
+      reclaimPolicy: "Retain",
+      volumeBindingMode: "WaitForFirstConsumer",
+      parameters: {},
+      draining: false,
+    });
+    state.nodeDisks.push(
+      {
+        nodeName: "ark-node-01",
+        devPath: "/dev/sdd",
+        stableId: "/dev/disk/by-id/wwn-0x5000c500a1b2c3d9",
+        wwn: "naa.5000c500a1b2c3d9",
+        serial: "ARK-DISK-04",
+        model: "NVMe Secondary",
+        sizeBytes: "85899345920",
+        transport: 1,
+        partitionCount: 0,
+        filesystem: "",
+        mountpoint: "",
+        classification: 4,
+        claimedBy: "",
+        claimPhase: 1,
+        observedAt: freshTs,
+        reportGeneration: "1",
+      },
+      {
+        nodeName: "ark-node-01",
+        devPath: "/dev/sdj",
+        stableId: "/dev/disk/by-id/unknown",
+        wwn: "",
+        serial: "",
+        model: "UnknownController",
+        sizeBytes: "53687091200",
+        transport: 5,
+        partitionCount: 0,
+        filesystem: "",
+        mountpoint: "",
+        classification: 4,
+        claimedBy: "",
+        claimPhase: 1,
+        observedAt: freshTs,
+        reportGeneration: "1",
+      },
+      {
+        nodeName: "ark-node-01",
+        devPath: "/dev/sdk",
+        stableId: "/dev/disk/by-id/wwn-0x5000c500a1b2c3e2",
+        wwn: "naa.5000c500a1b2c3e2",
+        serial: "ARK-DISK-06",
+        model: "NVMe Third",
+        sizeBytes: "53687091200",
+        transport: 1,
+        partitionCount: 0,
+        filesystem: "",
+        mountpoint: "",
+        classification: 4,
+        claimedBy: "",
+        claimPhase: 1,
+        observedAt: freshTs,
+        reportGeneration: "1",
+      }
+    );
+
+    let markProvisionAStarted!: () => void;
+    const provisionAStartedPromise = new Promise<void>((resolve) => {
+      markProvisionAStarted = resolve;
+    });
+    let releaseProvisionA!: () => void;
+    const releaseProvisionAPromise = new Promise<void>((resolve) => {
+      releaseProvisionA = resolve;
+    });
+    let releaseDupSnapshot!: () => void;
+    const dupSnapshotGate = new Promise<void>((resolve) => {
+      releaseDupSnapshot = resolve;
+    });
+    let releaseDrainPool!: () => void;
+    const drainPoolGate = new Promise<void>((resolve) => {
+      releaseDrainPool = resolve;
+    });
+
+    state.watchNodeDisksScriptQueue.push(
+      {
+        beforeFulfill: async () => {
+          await provisionAStartedPromise;
+        },
+        frames: [
+          {
+            eventType: 2,
+            disk: {
+              ...state.nodeDisks[3],
+              classification: 2,
+              claimedBy: "Existing-Workload",
+              claimPhase: 4,
+              mountpoint: "/var/mnt/existing",
+              observedAt: new Date().toISOString(),
+            },
+          },
+        ],
+      },
+      {
+        beforeFulfill: async () => {
+          await dupSnapshotGate;
+        },
+        frames: [
+          {
+            eventType: 1,
+            disk: {
+              ...state.nodeDisks[0],
+              observedAt: new Date().toISOString(),
+            },
+          },
+          {
+            eventType: 1,
+            disk: {
+              ...state.nodeDisks[3],
+              observedAt: new Date().toISOString(),
+            },
+          },
+          {
+            eventType: 1,
+            disk: {
+              ...state.nodeDisks[3],
+              devPath: "/dev/sdz",
+              model: "Cloned WWN Disk",
+              observedAt: new Date().toISOString(),
+            },
+          },
+          {
+            eventType: 1,
+            disk: {
+              ...state.nodeDisks[5],
+              observedAt: new Date().toISOString(),
+            },
+          },
+          { eventType: 1 },
+        ],
+      }
+    );
+    state.watchStorageBackendsScriptQueue.push({
+      beforeFulfill: async () => {
+        await drainPoolGate;
+      },
+      frames: [
+        {
+          eventType: 2,
+          pool: {
+            ...state.storagePools.find((p) => p.name === "longhorn-rwx")!,
+            draining: true,
+          },
+        },
+      ],
+    });
+    state.provisionNodeDiskBeforeFulfillQueue.push(async () => {
+      markProvisionAStarted();
+      await releaseProvisionAPromise;
+    });
+
+    await mountPhase5Mocks(browser, state);
+    try {
+      await app.open("/");
+      await screen.getByRole("button", /^Storage/).tap();
+      await screen.getByTestId("storage-tab-disks").tap();
+      const panel = screen.getByTestId("storage-node-disks-panel");
+      await panel.waitFor();
+
+      await expect(panel.getByTestId("locked-disk-_dev_sdj")).toBeVisible();
+      await expect(panel.getByTestId("node-disk-row-_dev_sdj")).toContainText("UNIDENTIFIABLE");
+      await expect(panel.getByTestId("select-disk-_dev_sdj")).toHaveCount(0);
+
+      await panel.getByTestId("select-disk-_dev_sdb").check();
+      await panel.getByTestId("select-disk-_dev_sdd").check();
+      await expect(panel.getByTestId("disk-mount-preview")).toContainText(
+        "/dev/sdd → /var/mnt/ark-59f851b2"
+      );
+      await expect(panel.getByTestId("disk-mount-preview")).toContainText(
+        "/dev/sdb → /var/mnt/ark-92b2646d"
+      );
+
+      let releaseUncheckedPreflight!: () => void;
+      state.listNodeDisksBeforeFulfillQueue.push(
+        () =>
+          new Promise<void>((resolve) => {
+            releaseUncheckedPreflight = resolve;
+          })
+      );
+      await panel.getByTestId("disk-preflight-ack").check();
+      await panel.getByTestId("run-disk-preflight-btn").tap();
+      await expect(panel.getByTestId("run-disk-preflight-btn")).toContainText(
+        "Running Pre-flight..."
+      );
+      await panel.getByTestId("disk-preflight-ack").uncheck();
+      await expect(panel.getByTestId("run-disk-preflight-btn")).toContainText("Run Pre-flight");
+      releaseUncheckedPreflight();
+      await expect(panel.getByTestId("disk-preflight-passed")).toHaveCount(0);
+      expect(state.provisionNodeDiskCalls.length).toBe(0);
+
+      let releasePoolEditPreflight!: () => void;
+      state.listNodeDisksBeforeFulfillQueue.push(
+        () =>
+          new Promise<void>((resolve) => {
+            releasePoolEditPreflight = resolve;
+          })
+      );
+      await panel.getByTestId("disk-preflight-ack").check();
+      await panel.getByTestId("run-disk-preflight-btn").tap();
+      await expect(panel.getByTestId("run-disk-preflight-btn")).toContainText(
+        "Running Pre-flight..."
+      );
+      await panel.getByTestId("disk-target-pool-input").fill("longhorn-fast");
+      await expect(panel.getByTestId("run-disk-preflight-btn")).toContainText("Run Pre-flight");
+      await expect(panel.getByTestId("disk-preflight-ack")).not.toBeChecked();
+
+      await panel.getByTestId("disk-preflight-ack").check();
+      await panel.getByTestId("run-disk-preflight-btn").tap();
+      await expect(panel.getByTestId("disk-preflight-passed")).toContainText("longhorn-fast");
+      releasePoolEditPreflight();
+      await expect(panel.getByTestId("disk-preflight-passed")).toContainText("longhorn-fast");
+
+      await panel.getByTestId("disk-target-pool-input").fill("longhorn-rwx");
+      await panel.getByTestId("disk-preflight-ack").check();
+      await panel.getByTestId("run-disk-preflight-btn").tap();
+      await expect(panel.getByTestId("disk-preflight-passed")).toContainText("2 disks");
+
+      await panel.getByTestId("open-disk-confirm-btn").tap();
+      const modal = screen.getByTestId("provision-disk-confirm-modal");
+      await modal.waitFor();
+      await modal.getByTestId("confirm-provision-disk-btn").tap();
+
+      await expect(panel.getByTestId("node-disk-row-_dev_sdd")).toContainText("IN USE");
+      releaseProvisionA();
+      await modal.waitFor({ state: "hidden" });
+
+      expect(state.provisionNodeDiskCalls.length).toBe(1);
+      expect(state.provisionNodeDiskCalls[0].stableId).toBe(
+        "/dev/disk/by-id/wwn-0x5000c500a1b2c3d4"
+      );
+      await expect(panel.getByTestId("guided-talos-patch-panel")).toContainText("talosctl");
+      await expect(panel.getByTestId("disk-partial-failure-alert")).toContainText("/dev/sdb");
+      await expect(panel.getByTestId("disk-partial-failure-alert")).toContainText("/dev/sdd");
+      await expect(panel.getByTestId("locked-disk-_dev_sdb")).toBeVisible();
+
+      state.nodeDisks = [
+        { ...state.nodeDisks[0], observedAt: new Date().toISOString() },
+        {
+          ...state.nodeDisks[3],
+          classification: 4,
+          claimedBy: "",
+          claimPhase: 1,
+          mountpoint: "",
+          observedAt: new Date().toISOString(),
+        },
+        { ...state.nodeDisks[5], observedAt: new Date().toISOString() },
+      ];
+      await panel.getByTestId("refresh-node-disks-btn").tap();
+      await panel.getByTestId("select-disk-_dev_sdd").check();
+      await panel.getByTestId("disk-preflight-ack").check();
+      await panel.getByTestId("run-disk-preflight-btn").tap();
+      await expect(panel.getByTestId("disk-preflight-passed")).toBeVisible();
+      await panel.getByTestId("open-disk-confirm-btn").tap();
+      await modal.waitFor();
+
+      releaseDupSnapshot();
+      await expect(panel.getByTestId("node-disk-row-_dev_sdd")).toContainText("UNIDENTIFIABLE", {
+        timeout: 10000,
+      });
+      await expect(panel.getByTestId("node-disk-row-_dev_sdz")).toContainText("UNIDENTIFIABLE", {
+        timeout: 10000,
+      });
+      await expect(modal.getByTestId("provision-disk-modal-error")).toContainText(
+        "Duplicate hardware identifier"
+      );
+      await expect(modal.getByTestId("confirm-provision-disk-btn")).toBeDisabled();
+      await modal.getByRole("button", { name: "Cancel" }).tap();
+      await modal.waitFor({ state: "hidden" });
+      expect(state.provisionNodeDiskCalls.length).toBe(1);
+
+      state.nodeDisks = [
+        { ...state.nodeDisks[0], observedAt: new Date().toISOString() },
+        { ...state.nodeDisks[2], observedAt: new Date().toISOString() },
+      ];
+      await panel.getByTestId("refresh-node-disks-btn").tap();
+      await panel.getByTestId("select-disk-_dev_sdk").check();
+      await panel.getByTestId("disk-preflight-ack").check();
+      await panel.getByTestId("run-disk-preflight-btn").tap();
+      await panel.getByTestId("open-disk-confirm-btn").tap();
+      await modal.waitFor();
+      releaseDrainPool();
+      await expect(modal.getByTestId("provision-disk-modal-error")).toContainText("is draining");
+      await expect(modal.getByTestId("confirm-provision-disk-btn")).toBeDisabled();
+      expect(state.provisionNodeDiskCalls.length).toBe(1);
+    } finally {
+      markProvisionAStarted();
+      releaseProvisionA();
+      releaseDupSnapshot();
+      releaseDrainPool();
+    }
   });
 });

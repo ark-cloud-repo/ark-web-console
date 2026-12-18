@@ -65,18 +65,172 @@ interface PartialFailureInfo {
   message: string;
 }
 
+interface NodeIdentityCounts {
+  stableIdCounts: Map<string, number>;
+  wwnCounts: Map<string, number>;
+  serialCounts: Map<string, number>;
+}
+
+interface PlanSignature {
+  nodeName: string;
+  target: HciProvisionTarget;
+  poolName: string;
+  setDefault: boolean;
+  stableIds: string[];
+}
+
+const SHA256_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+
+function rotr32(x: number, n: number): number {
+  return ((x >>> n) | (x << (32 - n))) >>> 0;
+}
+
+function sha256Hex(input: string): string {
+  const bytes = new TextEncoder().encode(input);
+  const bitLen = bytes.length * 8;
+  const totalLen = Math.ceil((bytes.length + 9) / 64) * 64;
+  const padded = new Uint8Array(totalLen);
+  padded.set(bytes);
+  padded[bytes.length] = 0x80;
+  const view = new DataView(padded.buffer);
+  view.setUint32(totalLen - 8, Math.floor(bitLen / 0x100000000), false);
+  view.setUint32(totalLen - 4, bitLen >>> 0, false);
+
+  let h0 = 0x6a09e667;
+  let h1 = 0xbb67ae85;
+  let h2 = 0x3c6ef372;
+  let h3 = 0xa54ff53a;
+  let h4 = 0x510e527f;
+  let h5 = 0x9b05688c;
+  let h6 = 0x1f83d9ab;
+  let h7 = 0x5be0cd19;
+
+  const w = new Uint32Array(64);
+  for (let offset = 0; offset < totalLen; offset += 64) {
+    for (let i = 0; i < 16; i += 1) {
+      w[i] = view.getUint32(offset + i * 4, false);
+    }
+    for (let i = 16; i < 64; i += 1) {
+      const s0 = rotr32(w[i - 15], 7) ^ rotr32(w[i - 15], 18) ^ (w[i - 15] >>> 3);
+      const s1 = rotr32(w[i - 2], 17) ^ rotr32(w[i - 2], 19) ^ (w[i - 2] >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+
+    let a = h0;
+    let b = h1;
+    let c = h2;
+    let d = h3;
+    let e = h4;
+    let f = h5;
+    let g = h6;
+    let h = h7;
+
+    for (let i = 0; i < 64; i += 1) {
+      const S1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
+      const ch = ((e & f) ^ (~e & g)) >>> 0;
+      const temp1 = (h + S1 + ch + SHA256_K[i] + w[i]) >>> 0;
+      const S0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
+      const maj = ((a & b) ^ (a & c) ^ (b & c)) >>> 0;
+      const temp2 = (S0 + maj) >>> 0;
+
+      h = g;
+      g = f;
+      f = e;
+      e = (d + temp1) >>> 0;
+      d = c;
+      c = b;
+      b = a;
+      a = (temp1 + temp2) >>> 0;
+    }
+
+    h0 = (h0 + a) >>> 0;
+    h1 = (h1 + b) >>> 0;
+    h2 = (h2 + c) >>> 0;
+    h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0;
+    h5 = (h5 + f) >>> 0;
+    h6 = (h6 + g) >>> 0;
+    h7 = (h7 + h) >>> 0;
+  }
+
+  return [h0, h1, h2, h3, h4, h5, h6, h7]
+    .map((v) => v.toString(16).padStart(8, "0"))
+    .join("");
+}
+
 function timestampToMs(ts?: Timestamp): number {
   if (!ts) return 0;
   const ms = Number(ts.seconds) * 1000 + Math.floor((ts.nanos ?? 0) / 1_000_000);
   return Number.isFinite(ms) && ms > 0 ? ms : 0;
 }
 
-function isPlaceholderHardwareId(suffix: string): boolean {
+const PLACEHOLDER_TOKENS = new Set([
+  "unknown",
+  "none",
+  "null",
+  "n/a",
+  "na",
+  "default",
+  "generic",
+  "unassigned",
+  "invalid",
+  "placeholder",
+]);
+
+function isPlaceholderValue(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed || /\s/.test(trimmed)) return true;
+  const lower = trimmed.toLowerCase();
+  if (PLACEHOLDER_TOKENS.has(lower)) return true;
+  const stripped = lower.replace(/[-.:_]/g, "");
+  return /^[0fx]+$/.test(stripped);
+}
+
+function isPriority1HardwareStableId(suffix: string): boolean {
   const lower = suffix.toLowerCase();
-  if (/^wwn-0x0+$/.test(lower)) return true;
-  if (/^nvme-eui\.0+$/.test(lower)) return true;
-  if (/^nvme-uuid\.0+(-0+)*$/.test(lower)) return true;
+  if (/^wwn-0x[0-9a-f]{8,}$/.test(lower)) {
+    return !/^wwn-0x0+$/.test(lower);
+  }
+  if (/^nvme-eui\.[0-9a-f]{16,}$/.test(lower)) {
+    return !/^nvme-eui\.0+$/.test(lower);
+  }
+  if (/^nvme-uuid\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(lower)) {
+    return !/^nvme-uuid\.0+(-0+)*$/.test(lower);
+  }
   return false;
+}
+
+function isPriority2HardwareStableId(suffix: string): boolean {
+  if (!/^(nvme|scsi|ata|virtio|usb|mmc)-[A-Za-z0-9.+:_-]+_[A-Za-z0-9.+:-]+$/i.test(suffix)) {
+    return false;
+  }
+  const sep = suffix.lastIndexOf("_");
+  if (sep < 0) return false;
+  const serialSuffix = suffix.slice(sep + 1);
+  return serialSuffix.length >= 3 && !isPlaceholderValue(serialSuffix);
+}
+
+function isValidHardwareWwn(wwn: string): boolean {
+  const trimmed = wwn.trim();
+  if (!trimmed || isPlaceholderValue(trimmed)) return false;
+  if (!/^(0x|naa\.|eui\.|t10\.|uuid\.)?[0-9a-fA-F-]{8,}$/.test(trimmed)) return false;
+  return /[1-9a-fA-F]/.test(trimmed);
+}
+
+function isValidHardwareSerial(serial: string): boolean {
+  const trimmed = serial.trim();
+  if (trimmed.length < 3) return false;
+  if (/\s/.test(trimmed) || trimmed.includes("/") || trimmed.includes("..")) return false;
+  return !isPlaceholderValue(trimmed);
 }
 
 export function isValidHardwareStableId(stableId: string): boolean {
@@ -88,12 +242,47 @@ export function isValidHardwareStableId(stableId: string): boolean {
   }
   const suffix = trimmed.slice("/dev/disk/by-id/".length);
   if (!suffix || suffix.includes("/") || suffix.includes("-part")) return false;
-  if (isPlaceholderHardwareId(suffix)) return false;
-  return true;
+  return isPriority1HardwareStableId(suffix) || isPriority2HardwareStableId(suffix);
+}
+
+function buildNodeIdentityCounts(disks: NodeDisk[]): NodeIdentityCounts {
+  const stableIdCounts = new Map<string, number>();
+  const wwnCounts = new Map<string, number>();
+  const serialCounts = new Map<string, number>();
+  for (const d of disks) {
+    const sid = d.stableId.trim();
+    if (sid) {
+      stableIdCounts.set(sid, (stableIdCounts.get(sid) ?? 0) + 1);
+    }
+    const wwn = d.wwn.trim().toLowerCase();
+    if (wwn) {
+      wwnCounts.set(wwn, (wwnCounts.get(wwn) ?? 0) + 1);
+    }
+    const serial = d.serial.trim().toLowerCase();
+    if (serial) {
+      serialCounts.set(serial, (serialCounts.get(serial) ?? 0) + 1);
+    }
+  }
+  return { stableIdCounts, wwnCounts, serialCounts };
 }
 
 function diskProvisionKey(nodeName: string, stableId: string): string {
   return `${nodeName}::${stableId}`;
+}
+
+function planMatchesPreflight(preflight: PreflightResult, plan: PlanSignature): boolean {
+  if (
+    preflight.nodeName !== plan.nodeName ||
+    preflight.target !== plan.target ||
+    preflight.poolName !== plan.poolName ||
+    preflight.setDefault !== plan.setDefault ||
+    preflight.disks.length !== plan.stableIds.length
+  ) {
+    return false;
+  }
+  const preIds = new Set(preflight.disks.map((d) => d.stableId));
+  if (preIds.size !== plan.stableIds.length) return false;
+  return plan.stableIds.every((id) => preIds.has(id));
 }
 
 function poolMatchesHciTarget(pool: StoragePool, target: HciProvisionTarget): boolean {
@@ -121,7 +310,7 @@ function evaluateDiskEligibility(
   nowMs: number,
   inventoryError: string | null,
   alreadyProvisionedIds: Set<string>,
-  stableIdCounts: Map<string, number>
+  identityCounts: NodeIdentityCounts
 ): DiskEligibility {
   if (
     disk.classification === DiskClassification.OS_PROTECTED ||
@@ -198,14 +387,32 @@ function evaluateDiskEligibility(
     };
   }
   const trimmedStableId = disk.stableId.trim();
+  const trimmedWwn = disk.wwn.trim();
+  const trimmedSerial = disk.serial.trim();
+  const suffix = trimmedStableId.startsWith("/dev/disk/by-id/")
+    ? trimmedStableId.slice("/dev/disk/by-id/".length)
+    : "";
+  const isPriority1 = isPriority1HardwareStableId(suffix);
+  const duplicateStableId = (identityCounts.stableIdCounts.get(trimmedStableId) ?? 0) !== 1;
+  const invalidWwn =
+    Boolean(trimmedWwn) &&
+    (!isValidHardwareWwn(trimmedWwn) ||
+      (identityCounts.wwnCounts.get(trimmedWwn.toLowerCase()) ?? 0) !== 1);
+  const invalidPriority2Serial =
+    !isPriority1 &&
+    (!isValidHardwareSerial(trimmedSerial) ||
+      (identityCounts.serialCounts.get(trimmedSerial.toLowerCase()) ?? 0) !== 1 ||
+      !suffix.toLowerCase().endsWith(`_${trimmedSerial.toLowerCase()}`));
   if (
     !isValidHardwareStableId(trimmedStableId) ||
-    (stableIdCounts.get(trimmedStableId) ?? 0) > 1
+    duplicateStableId ||
+    invalidWwn ||
+    invalidPriority2Serial
   ) {
     return {
       selectable: false,
       reason:
-        "Missing or duplicate hardware /dev/disk/by-id WWN/serial (bus_path and by-path are forbidden).",
+        "Missing, placeholder, or duplicate hardware /dev/disk/by-id WWN/EUI/NGUID or unique serial (bus_path and by-path are forbidden).",
       badgeLabel: "UNIDENTIFIABLE",
       badgeTone: "red",
     };
@@ -243,14 +450,58 @@ function evaluateDiskEligibility(
   };
 }
 
-function deterministicMountPreview(stableId: string): string {
-  let hash = 2166136261;
-  for (let i = 0; i < stableId.length; i += 1) {
-    hash ^= stableId.charCodeAt(i);
-    hash = Math.imul(hash, 16777619);
+function validateDiskForLiveProvision(
+  verifiedDisk: NodeDisk,
+  poolName: string,
+  target: HciProvisionTarget,
+  liveState: {
+    storagePools: StoragePool[];
+    nodeDisks: NodeDisk[];
+    nodeDisksError: string | null;
+  },
+  provisionedKeys: Set<string>,
+  nowMs: number
+): string | null {
+  const livePool = liveState.storagePools.find((p) => p.name === poolName) ?? null;
+  if (livePool?.draining) {
+    return `Target pool '${livePool.name}' is draining.`;
   }
-  const hex = (hash >>> 0).toString(16).padStart(8, "0");
-  return `/var/mnt/ark-${hex}`;
+  if (livePool && !poolMatchesHciTarget(livePool, target)) {
+    return `Target pool '${livePool.name}' belongs to a different storage backend.`;
+  }
+  const liveNodeDisks = liveState.nodeDisks.filter((d) => d.nodeName === verifiedDisk.nodeName);
+  const liveCounts = buildNodeIdentityCounts(liveNodeDisks);
+  const matches = liveNodeDisks.filter((d) => d.stableId === verifiedDisk.stableId);
+  if (matches.length !== 1) {
+    return matches.length === 0
+      ? `DISK_IDENTITY_CHANGED: Disk ${verifiedDisk.devPath} (${verifiedDisk.stableId}) disappeared from node inventory.`
+      : `DISK_IDENTITY_CHANGED: Duplicate hardware identifier ${verifiedDisk.stableId} detected on node ${verifiedDisk.nodeName}.`;
+  }
+  const liveMatch = matches[0];
+  if (
+    liveMatch.devPath !== verifiedDisk.devPath ||
+    liveMatch.sizeBytes !== verifiedDisk.sizeBytes ||
+    liveMatch.wwn !== verifiedDisk.wwn ||
+    liveMatch.serial !== verifiedDisk.serial
+  ) {
+    return `DISK_IDENTITY_CHANGED: Disk ${verifiedDisk.devPath} (${verifiedDisk.stableId}) identity or capacity changed after pre-flight.`;
+  }
+  const elig = evaluateDiskEligibility(
+    liveMatch,
+    liveNodeDisks,
+    nowMs,
+    liveState.nodeDisksError,
+    provisionedKeys,
+    liveCounts
+  );
+  if (!elig.selectable) {
+    return `Disk ${liveMatch.devPath} is no longer eligible: ${elig.reason}`;
+  }
+  return null;
+}
+
+function deterministicMountPreview(stableId: string): string {
+  return `/var/mnt/ark-${sha256Hex(stableId).slice(0, 8)}`;
 }
 
 function transportLabel(transport: DiskTransport): string {
@@ -340,6 +591,7 @@ export function NodeDisksPanel({ onModalOpenChange }: NodeDisksPanelProps) {
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
   const mountedRef = useRef(true);
+  const ackCheckedRef = useRef(false);
   const preflightSeqRef = useRef(0);
   const provisionSeqRef = useRef(0);
   const provisioningRef = useRef(false);
@@ -347,13 +599,20 @@ export function NodeDisksPanel({ onModalOpenChange }: NodeDisksPanelProps) {
   const confirmBtnRef = useRef<HTMLButtonElement | null>(null);
   const returnFocusRef = useRef<HTMLElement | null>(null);
 
+  const updateAckChecked = (next: boolean) => {
+    ackCheckedRef.current = next;
+    setAckChecked(next);
+  };
+
   useEffect(() => {
     preflightSeqRef.current += 1;
     provisionSeqRef.current += 1;
     provisioningRef.current = false;
     setProvisioning(false);
+    setPreflightRunning(false);
     setProvisionedIds(new Set());
     setSelectedStableIds([]);
+    ackCheckedRef.current = false;
     setAckChecked(false);
     setPreflightState(null);
     setPreflightError(null);
@@ -380,8 +639,11 @@ export function NodeDisksPanel({ onModalOpenChange }: NodeDisksPanelProps) {
     if (!selectedNode && nodeNames.length > 0) {
       setSelectedNode(nodeNames[0]);
     } else if (selectedNode && nodeNames.length > 0 && !nodeNames.includes(selectedNode)) {
+      preflightSeqRef.current += 1;
+      setPreflightRunning(false);
       setSelectedNode(nodeNames[0]);
       setSelectedStableIds([]);
+      ackCheckedRef.current = false;
       setAckChecked(false);
       setPreflightState(null);
       setPreflightError(null);
@@ -422,16 +684,10 @@ export function NodeDisksPanel({ onModalOpenChange }: NodeDisksPanelProps) {
     [nodeDisks, activeNodeName]
   );
 
-  const stableIdCounts = useMemo(() => {
-    const counts = new Map<string, number>();
-    for (const d of nodeDisksForNode) {
-      const key = d.stableId.trim();
-      if (key) {
-        counts.set(key, (counts.get(key) ?? 0) + 1);
-      }
-    }
-    return counts;
-  }, [nodeDisksForNode]);
+  const identityCounts = useMemo(
+    () => buildNodeIdentityCounts(nodeDisksForNode),
+    [nodeDisksForNode]
+  );
 
   const eligibilityMap = useMemo(() => {
     const map = new Map<NodeDisk, DiskEligibility>();
@@ -444,12 +700,12 @@ export function NodeDisksPanel({ onModalOpenChange }: NodeDisksPanelProps) {
           nowMs,
           nodeDisksError,
           provisionedIds,
-          stableIdCounts
+          identityCounts
         )
       );
     }
     return map;
-  }, [nodeDisksForNode, nowMs, nodeDisksError, provisionedIds, stableIdCounts]);
+  }, [nodeDisksForNode, nowMs, nodeDisksError, provisionedIds, identityCounts]);
 
   const selectedDisks = useMemo(
     () =>
@@ -469,12 +725,16 @@ export function NodeDisksPanel({ onModalOpenChange }: NodeDisksPanelProps) {
     );
     if (selectedStableIds.some((id) => !validIds.has(id))) {
       setSelectedStableIds((prev) => prev.filter((id) => validIds.has(id)));
-      if (!provisioningRef.current) {
+      if (!provisioningRef.current && !confirmModalOpen) {
+        preflightSeqRef.current += 1;
+        setPreflightRunning(false);
+        ackCheckedRef.current = false;
         setAckChecked(false);
         setPreflightState(null);
+        setPreflightError(null);
       }
     }
-  }, [nodeDisksForNode, eligibilityMap, selectedStableIds]);
+  }, [nodeDisksForNode, eligibilityMap, selectedStableIds, confirmModalOpen]);
 
   const readyNodesCount = nodes.filter((n) => n.ready).length;
   const haThreeReplicaEligible = !singleNodeCluster && readyNodesCount >= 3;
@@ -493,23 +753,39 @@ export function NodeDisksPanel({ onModalOpenChange }: NodeDisksPanelProps) {
 
   const setDefaultDisabled = Boolean(existingTargetPool?.defaultPool);
 
-  const resetPlanState = () => {
+  const currentPlan: PlanSignature = {
+    nodeName: activeNodeName,
+    target: activeTarget,
+    poolName: trimmedPoolName,
+    setDefault: setDefault && !setDefaultDisabled,
+    stableIds: selectedDisks.map((d) => d.stableId),
+  };
+  const currentPlanRef = useRef<PlanSignature>(currentPlan);
+  currentPlanRef.current = currentPlan;
+
+  const preflightMatchesCurrentPlan = Boolean(
+    preflightState &&
+      ackChecked &&
+      planMatchesPreflight(preflightState, currentPlan)
+  );
+
+  const cancelPreflight = (clearAck: boolean) => {
     preflightSeqRef.current += 1;
-    setAckChecked(false);
+    setPreflightRunning(false);
     setPreflightState(null);
     setPreflightError(null);
+    setConfirmModalOpen(false);
+    if (clearAck) {
+      updateAckChecked(false);
+    }
   };
 
   const handleSelectNode = (nextNode: string) => {
     if (nextNode === selectedNode) return;
-    preflightSeqRef.current += 1;
     provisionSeqRef.current += 1;
+    cancelPreflight(true);
     setSelectedNode(nextNode);
     setSelectedStableIds([]);
-    setAckChecked(false);
-    setPreflightState(null);
-    setPreflightError(null);
-    setConfirmModalOpen(false);
     setPartialFailure(null);
     setGuidedPatches([]);
   };
@@ -522,7 +798,7 @@ export function NodeDisksPanel({ onModalOpenChange }: NodeDisksPanelProps) {
       return prev.filter((id) => id !== stableId);
     });
     setPartialFailure(null);
-    resetPlanState();
+    cancelPreflight(true);
   };
 
   const handleModeChange = (nextMode: "mount" | "ceph") => {
@@ -531,19 +807,19 @@ export function NodeDisksPanel({ onModalOpenChange }: NodeDisksPanelProps) {
       nextMode === "ceph" ? HciProvisionTarget.ROOK_CEPH : mountTarget;
     setPoolName(defaultPoolForTarget(nextTarget));
     setSetDefault(false);
-    resetPlanState();
+    cancelPreflight(true);
   };
 
   const handleMountTargetChange = (nextTarget: HciProvisionTarget) => {
     setMountTarget(nextTarget);
     setPoolName(defaultPoolForTarget(nextTarget));
     setSetDefault(false);
-    resetPlanState();
+    cancelPreflight(true);
   };
 
   const handleRefreshDisks = async () => {
     setRefreshing(true);
-    resetPlanState();
+    cancelPreflight(true);
     try {
       await refreshNodeDisks(activeNodeName);
     } finally {
@@ -556,7 +832,7 @@ export function NodeDisksPanel({ onModalOpenChange }: NodeDisksPanelProps) {
   const handleRunPreflight = async () => {
     if (
       selectedDisks.length === 0 ||
-      !ackChecked ||
+      !ackCheckedRef.current ||
       poolValidationError ||
       preflightRunning ||
       provisioningRef.current
@@ -581,6 +857,7 @@ export function NodeDisksPanel({ onModalOpenChange }: NodeDisksPanelProps) {
       if (
         !mountedRef.current ||
         preflightSeqRef.current !== reqSeq ||
+        !ackCheckedRef.current ||
         useClusterStore.getState().sessionEpoch !== startEpoch
       ) {
         return;
@@ -594,18 +871,27 @@ export function NodeDisksPanel({ onModalOpenChange }: NodeDisksPanelProps) {
       setNowMs(freshNow);
 
       const freshNodeDisks = res.disks.filter((d) => d.nodeName === capturedNode);
-      const freshCounts = new Map<string, number>();
-      for (const d of freshNodeDisks) {
-        const key = d.stableId.trim();
-        if (key) freshCounts.set(key, (freshCounts.get(key) ?? 0) + 1);
-      }
+      const freshCounts = buildNodeIdentityCounts(freshNodeDisks);
 
       const verified: NodeDisk[] = [];
       for (const sel of capturedSelection) {
-        const fresh = freshNodeDisks.find((d) => d.stableId === sel.stableId);
-        if (!fresh) {
+        const matches = freshNodeDisks.filter((d) => d.stableId === sel.stableId);
+        if (matches.length === 0) {
           setPreflightError(
             `DISK_IDENTITY_CHANGED: ${sel.devPath} (${sel.stableId}) disappeared during pre-flight verification.`
+          );
+          return;
+        }
+        if (matches.length > 1) {
+          setPreflightError(
+            `DISK_IDENTITY_CHANGED: duplicate hardware identifier ${sel.stableId} reported on node ${capturedNode}.`
+          );
+          return;
+        }
+        const fresh = matches[0];
+        if (fresh.devPath !== sel.devPath) {
+          setPreflightError(
+            `DISK_IDENTITY_CHANGED: device path changed from ${sel.devPath} to ${fresh.devPath} during pre-flight.`
           );
           return;
         }
@@ -648,6 +934,7 @@ export function NodeDisksPanel({ onModalOpenChange }: NodeDisksPanelProps) {
       if (
         !mountedRef.current ||
         preflightSeqRef.current !== reqSeq ||
+        !ackCheckedRef.current ||
         useClusterStore.getState().sessionEpoch !== startEpoch
       ) {
         return;
@@ -691,58 +978,29 @@ export function NodeDisksPanel({ onModalOpenChange }: NodeDisksPanelProps) {
   };
 
   const handleConfirmProvision = async () => {
-    if (!preflightState || provisioningRef.current) return;
-    const liveState = useClusterStore.getState();
-    const liveNow = Date.now();
-    const livePool = liveState.storagePools.find((p) => p.name === preflightState.poolName) ?? null;
-    if (livePool?.draining || (livePool && !poolMatchesHciTarget(livePool, preflightState.target))) {
-      setPreflightError(
-        livePool.draining
-          ? `Target pool '${livePool.name}' is draining.`
-          : `Target pool '${livePool.name}' belongs to a different storage backend.`
-      );
-      setPreflightState(null);
-      setAckChecked(false);
-      setConfirmModalOpen(false);
+    const plan = preflightState;
+    if (!plan || provisioningRef.current) return;
+    if (!ackCheckedRef.current || !planMatchesPreflight(plan, currentPlanRef.current)) {
+      cancelPreflight(true);
+      setPreflightError("Plan or acknowledgment changed; re-run pre-flight verification.");
       return;
     }
-    const liveNodeDisks = liveState.nodeDisks.filter(
-      (d) => d.nodeName === preflightState.nodeName
-    );
-    const liveCounts = new Map<string, number>();
-    for (const d of liveNodeDisks) {
-      const key = d.stableId.trim();
-      if (key) liveCounts.set(key, (liveCounts.get(key) ?? 0) + 1);
-    }
-    for (const verifiedDisk of preflightState.disks) {
-      const liveMatch = liveNodeDisks.find((d) => d.stableId === verifiedDisk.stableId);
-      if (
-        !liveMatch ||
-        liveMatch.sizeBytes !== verifiedDisk.sizeBytes ||
-        liveMatch.wwn !== verifiedDisk.wwn ||
-        liveMatch.serial !== verifiedDisk.serial
-      ) {
-        setPreflightError(
-          "DISK_IDENTITY_CHANGED: disk inventory changed after pre-flight; re-run pre-flight."
-        );
-        setPreflightState(null);
-        setAckChecked(false);
-        setConfirmModalOpen(false);
-        return;
-      }
-      const elig = evaluateDiskEligibility(
-        liveMatch,
-        liveNodeDisks,
-        liveNow,
-        liveState.nodeDisksError,
-        provisionedIds,
-        liveCounts
+
+    const completedKeys = new Set(provisionedIds);
+    const liveState = useClusterStore.getState();
+    const initialNow = Date.now();
+    for (const verifiedDisk of plan.disks) {
+      const preErr = validateDiskForLiveProvision(
+        verifiedDisk,
+        plan.poolName,
+        plan.target,
+        liveState,
+        completedKeys,
+        initialNow
       );
-      if (!elig.selectable) {
-        setPreflightError(`Pre-flight expired for ${liveMatch.devPath}: ${elig.reason}`);
-        setPreflightState(null);
-        setAckChecked(false);
-        setConfirmModalOpen(false);
+      if (preErr) {
+        cancelPreflight(true);
+        setPreflightError(preErr);
         return;
       }
     }
@@ -762,27 +1020,60 @@ export function NodeDisksPanel({ onModalOpenChange }: NodeDisksPanelProps) {
     const succeededDisks: NodeDisk[] = [];
     const collectedPatches: GuidedPatchInfo[] = [];
 
-    for (let i = 0; i < preflightState.disks.length; i += 1) {
-      const disk = preflightState.disks[i];
-      const isLast = i === preflightState.disks.length - 1;
+    for (let i = 0; i < plan.disks.length; i += 1) {
+      const disk = plan.disks[i];
+      const isLast = i === plan.disks.length - 1;
+      const iterState = useClusterStore.getState();
+      const iterErr = validateDiskForLiveProvision(
+        disk,
+        plan.poolName,
+        plan.target,
+        iterState,
+        completedKeys,
+        Date.now()
+      );
+      if (iterErr) {
+        provisioningRef.current = false;
+        setProvisioning(false);
+        setConfirmModalOpen(false);
+        setPreflightState(null);
+        updateAckChecked(false);
+        if (collectedPatches.length > 0) {
+          setGuidedPatches(collectedPatches);
+        }
+        if (succeededDisks.length > 0) {
+          setPartialFailure({
+            succeeded: succeededDisks,
+            failed: disk,
+            message: iterErr,
+          });
+        } else {
+          setPreflightError(iterErr);
+        }
+        void refreshNodeDisks(plan.nodeName);
+        void refreshAll();
+        return;
+      }
       try {
         const res = await storageAdminClient.provisionNodeDisk({
           nodeName: disk.nodeName,
           devPath: disk.devPath,
           stableId: disk.stableId,
-          target: preflightState.target,
-          poolName: preflightState.poolName,
-          setDefault: isLast && preflightState.setDefault,
+          target: plan.target,
+          poolName: plan.poolName,
+          setDefault: isLast && plan.setDefault,
           expectedSizeBytes: disk.sizeBytes,
         });
         if (!isCurrent()) {
           provisioningRef.current = false;
           return;
         }
+        const key = diskProvisionKey(disk.nodeName, disk.stableId);
+        completedKeys.add(key);
         succeededDisks.push(disk);
         setProvisionedIds((prev) => {
           const next = new Set(prev);
-          next.add(diskProvisionKey(disk.nodeName, disk.stableId));
+          next.add(key);
           return next;
         });
         setSelectedStableIds((prev) => prev.filter((id) => id !== disk.stableId));
@@ -813,7 +1104,7 @@ export function NodeDisksPanel({ onModalOpenChange }: NodeDisksPanelProps) {
         setProvisioning(false);
         setConfirmModalOpen(false);
         setPreflightState(null);
-        setAckChecked(false);
+        updateAckChecked(false);
         if (collectedPatches.length > 0) {
           setGuidedPatches(collectedPatches);
         }
@@ -822,7 +1113,7 @@ export function NodeDisksPanel({ onModalOpenChange }: NodeDisksPanelProps) {
           failed: disk,
           message: formatSafeStorageError(err, "Failed to provision node disk."),
         });
-        void refreshNodeDisks(preflightState.nodeName);
+        void refreshNodeDisks(plan.nodeName);
         void refreshAll();
         return;
       }
@@ -837,9 +1128,9 @@ export function NodeDisksPanel({ onModalOpenChange }: NodeDisksPanelProps) {
     setConfirmModalOpen(false);
     setSelectedStableIds([]);
     setPreflightState(null);
-    setAckChecked(false);
+    updateAckChecked(false);
     setGuidedPatches(collectedPatches);
-    void refreshNodeDisks(preflightState.nodeName);
+    void refreshNodeDisks(plan.nodeName);
     void refreshAll();
   };
 
@@ -860,27 +1151,23 @@ export function NodeDisksPanel({ onModalOpenChange }: NodeDisksPanelProps) {
 
   const modalBlockedReason = (() => {
     if (!confirmModalOpen || !preflightState) return null;
-    const livePool = storagePools.find((p) => p.name === preflightState.poolName) ?? null;
-    if (livePool?.draining) {
-      return `Target pool '${livePool.name}' is draining.`;
-    }
-    if (livePool && !poolMatchesHciTarget(livePool, preflightState.target)) {
-      return `Target pool '${livePool.name}' belongs to a different storage backend.`;
-    }
+    if (provisioning) return null;
+    const liveState = { storagePools, nodeDisks, nodeDisksError };
     for (const verifiedDisk of preflightState.disks) {
-      const liveMatch = nodeDisksForNode.find((d) => d.stableId === verifiedDisk.stableId);
-      if (
-        !liveMatch ||
-        liveMatch.sizeBytes !== verifiedDisk.sizeBytes ||
-        liveMatch.wwn !== verifiedDisk.wwn ||
-        liveMatch.serial !== verifiedDisk.serial
-      ) {
-        return `Disk ${verifiedDisk.devPath} (${verifiedDisk.stableId}) identity or capacity changed after pre-flight.`;
+      const err = validateDiskForLiveProvision(
+        verifiedDisk,
+        preflightState.poolName,
+        preflightState.target,
+        liveState,
+        provisionedIds,
+        nowMs
+      );
+      if (err) {
+        return err;
       }
-      const elig = eligibilityMap.get(liveMatch);
-      if (!elig?.selectable && !provisioning) {
-        return `Disk ${liveMatch.devPath} is no longer eligible: ${elig?.reason ?? "Unavailable"}`;
-      }
+    }
+    if (!ackChecked || !planMatchesPreflight(preflightState, currentPlan)) {
+      return "Plan or acknowledgment changed after pre-flight; re-run pre-flight.";
     }
     return null;
   })();
@@ -1050,7 +1337,7 @@ export function NodeDisksPanel({ onModalOpenChange }: NodeDisksPanelProps) {
                 </td>
               </tr>
             ) : (
-              nodeDisksForNode.map((disk) => {
+              nodeDisksForNode.map((disk, idx) => {
                 const elig = eligibilityMap.get(disk) ?? {
                   selectable: false,
                   reason: "Unavailable",
@@ -1060,7 +1347,7 @@ export function NodeDisksPanel({ onModalOpenChange }: NodeDisksPanelProps) {
                 const style = badgeStyle(elig.badgeTone);
                 const checked =
                   elig.selectable && selectedStableIds.includes(disk.stableId);
-                const rowKey = `${disk.nodeName}:${disk.stableId || disk.devPath}`;
+                const rowKey = `${disk.nodeName}:${disk.devPath}:${disk.stableId}:${idx}`;
                 const testSlug = disk.devPath.replace(/[^a-z0-9_-]/gi, "_");
                 const isOsProtected =
                   disk.classification === DiskClassification.OS_PROTECTED ||
@@ -1241,7 +1528,7 @@ export function NodeDisksPanel({ onModalOpenChange }: NodeDisksPanelProps) {
               value={poolName}
               onChange={(e) => {
                 setPoolName(e.target.value);
-                resetPlanState();
+                cancelPreflight(true);
               }}
               className="mono-telemetry h-8 w-full rounded-[4px] border border-[#52525b] bg-[#09090b] px-2.5 text-[12px] text-[#fafafa]"
             />
@@ -1276,7 +1563,7 @@ export function NodeDisksPanel({ onModalOpenChange }: NodeDisksPanelProps) {
             checked={!setDefaultDisabled && setDefault}
             onChange={(e) => {
               setSetDefault(e.target.checked);
-              resetPlanState();
+              cancelPreflight(true);
             }}
             className="h-4 w-4 accent-[#8b5cf6]"
           />
@@ -1316,10 +1603,10 @@ export function NodeDisksPanel({ onModalOpenChange }: NodeDisksPanelProps) {
               disabled={selectedDisks.length === 0}
               checked={ackChecked}
               onChange={(e) => {
-                setAckChecked(e.target.checked);
-                if (!e.target.checked) {
-                  setPreflightState(null);
-                  setPreflightError(null);
+                const next = e.target.checked;
+                updateAckChecked(next);
+                if (!next) {
+                  cancelPreflight(false);
                 }
               }}
               className="h-4 w-4 accent-[#8b5cf6]"
@@ -1370,11 +1657,13 @@ export function NodeDisksPanel({ onModalOpenChange }: NodeDisksPanelProps) {
               <button
                 type="button"
                 data-testid="open-disk-confirm-btn"
+                disabled={!preflightMatchesCurrentPlan}
                 onClick={(e) => {
+                  if (!preflightMatchesCurrentPlan) return;
                   returnFocusRef.current = e.currentTarget;
                   setConfirmModalOpen(true);
                 }}
-                className="h-7 rounded-[4px] bg-[#8b5cf6] px-3 text-[11px] font-semibold text-[#09090b] hover:bg-[#a78bfa]"
+                className="h-7 rounded-[4px] bg-[#8b5cf6] px-3 text-[11px] font-semibold text-[#09090b] hover:bg-[#a78bfa] disabled:cursor-not-allowed disabled:bg-[#27272a] disabled:text-[#a1a1aa]"
               >
                 Review & Confirm Provisioning
               </button>

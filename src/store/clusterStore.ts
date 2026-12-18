@@ -180,8 +180,8 @@ function sessionResetState(
 
 function sameNodeDisk(a: NodeDisk, b: NodeDisk): boolean {
   if (a.nodeName !== b.nodeName) return false;
-  if (a.stableId && b.stableId) return a.stableId === b.stableId;
-  return a.devPath !== "" && a.devPath === b.devPath;
+  if (a.devPath && b.devPath) return a.devPath === b.devPath;
+  return a.stableId !== "" && a.stableId === b.stableId;
 }
 
 function beginSessionBoundary() {
@@ -1047,13 +1047,7 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
                 continue;
               }
               if (msg.disk) {
-                const incoming = msg.disk;
-                const idx = pendingDisks.findIndex((d) => sameNodeDisk(d, incoming));
-                if (idx >= 0) {
-                  pendingDisks[idx] = incoming;
-                } else {
-                  pendingDisks.push(incoming);
-                }
+                pendingDisks.push(msg.disk);
               }
               continue;
             }
