@@ -17,6 +17,7 @@ import {
 } from "@ark/proto/ark/v1/network_pb";
 import { NodeService } from "@ark/proto/ark/v1/node_pb";
 import { PluginService } from "@ark/proto/ark/v1/plugin_pb";
+import { StorageAdminService } from "@ark/proto/ark/v1/storage_admin_pb";
 import { StorageService } from "@ark/proto/ark/v1/storage_pb";
 import {
   IntentService,
@@ -250,6 +251,7 @@ export const networkClient = createClient(NetworkService, transport);
 export const networkDiagnosticsClient = createClient(NetworkDiagnosticsService, transport);
 export const patchBayClient = createClient(PatchBayService, transport);
 export const storageClient = createClient(StorageService, transport);
+export const storageAdminClient = createClient(StorageAdminService, transport);
 export const nodeClient = createClient(NodeService, transport);
 export const activityClient = createClient(ActivityService, transport);
 export const timeMachineClient = createClient(TimeMachineService, transport);
