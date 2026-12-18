@@ -91,9 +91,17 @@ export function CreateWorkloadDrawer() {
   const [bootStoragePool, setBootStoragePool] = useState("");
   const [cloudInitOpen, setCloudInitOpen] = useState(false);
   const [cloudInitUsername, setCloudInitUsername] = useState("");
-  const [cloudInitPassword, setCloudInitPassword] = useState("");
+  const cloudInitPasswordRef = useRef<HTMLInputElement | null>(null);
+  const [hasCloudInitPassword, setHasCloudInitPassword] = useState(false);
   const [cloudInitSshKeys, setCloudInitSshKeys] = useState("");
   const [directSubmitting, setDirectSubmitting] = useState(false);
+
+  const clearCloudInitPassword = () => {
+    if (cloudInitPasswordRef.current) {
+      cloudInitPasswordRef.current.value = "";
+    }
+    setHasCloudInitPassword(false);
+  };
 
   const [validationStatus, setValidationStatus] = useState<{
     state: "idle" | "passed" | "failed";
@@ -121,6 +129,9 @@ export function CreateWorkloadDrawer() {
       mountedRef.current = false;
       validationSeqRef.current += 1;
       submitSeqRef.current += 1;
+      if (cloudInitPasswordRef.current) {
+        cloudInitPasswordRef.current.value = "";
+      }
     };
   }, []);
 
@@ -142,7 +153,7 @@ export function CreateWorkloadDrawer() {
     setServerFieldError(ipRef.current, false);
     setServerFieldError(nameRef.current, false);
     setServerFieldError(subnetRef.current, false);
-    setCloudInitPassword("");
+    clearCloudInitPassword();
     if (!open) {
       return;
     }
@@ -236,7 +247,7 @@ export function CreateWorkloadDrawer() {
   const hasCloudInitCreds =
     kind === ResourceKind.VIRTUAL_MACHINE &&
     (cloudInitUsername.trim() !== "" ||
-      cloudInitPassword !== "" ||
+      hasCloudInitPassword ||
       parsedSshKeys.length > 0);
   const isStagedCloudInitBlocked =
     mode === TransactionMode.STAGED && hasCloudInitCreds;
@@ -430,7 +441,7 @@ export function CreateWorkloadDrawer() {
         addToDraft(op, requestTenant);
         setName("");
         setStaticIp("");
-        setCloudInitPassword("");
+        clearCloudInitPassword();
         setOpen(false);
         setCartOpen(true);
         return;
@@ -444,6 +455,7 @@ export function CreateWorkloadDrawer() {
           setServerFieldError(ipRef.current, true);
           ipRef.current?.focus();
         }
+        clearCloudInitPassword();
         setValidationStatus({
           state: "failed",
           message: msg,
@@ -454,6 +466,8 @@ export function CreateWorkloadDrawer() {
 
       if (hasCloudInitCreds) {
         setDirectSubmitting(true);
+        const rawPassword = cloudInitPasswordRef.current?.value ?? "";
+        clearCloudInitPassword();
         try {
           const selectedSubnet = subnets.find((s) => s.id === subnetId);
           const vcpuNum = Number.parseInt(vcpu, 10) || 1;
@@ -491,12 +505,11 @@ export function CreateWorkloadDrawer() {
             }),
             cloudInitInput: create(CloudInitInputSchema, {
               username: cloudInitUsername.trim() || "ubuntu",
-              password: cloudInitPassword,
+              password: rawPassword,
               sshAuthorizedKeys: parsedSshKeys,
             }),
           });
           if (!isCurrent()) return;
-          setCloudInitPassword("");
           setCloudInitUsername("");
           setCloudInitSshKeys("");
           applyMutationReceipt(created.receipt, undefined, requestTenant);
@@ -507,6 +520,7 @@ export function CreateWorkloadDrawer() {
           setOpen(false);
           return;
         } finally {
+          clearCloudInitPassword();
           setDirectSubmitting(false);
         }
       }
@@ -520,9 +534,10 @@ export function CreateWorkloadDrawer() {
       if (!isCurrent()) return;
       setName("");
       setStaticIp("");
-      setCloudInitPassword("");
+      clearCloudInitPassword();
       setOpen(false);
     } catch (err) {
+      clearCloudInitPassword();
       if (!isCurrent()) return;
       setSubmitError(err instanceof Error ? err.message : "Commit failed");
     }
@@ -989,7 +1004,12 @@ export function CreateWorkloadDrawer() {
                 <button
                   type="button"
                   data-testid="toggle-cloudinit-btn"
-                  onClick={() => setCloudInitOpen((v) => !v)}
+                  onClick={() => {
+                    if (cloudInitOpen) {
+                      clearCloudInitPassword();
+                    }
+                    setCloudInitOpen((v) => !v);
+                  }}
                   className="flex w-full items-center justify-between px-2.5 py-2 text-left text-[11px] font-medium uppercase tracking-wider text-[#a1a1aa] hover:text-[#fafafa]"
                 >
                   <span className="flex items-center gap-1.5">
@@ -1031,11 +1051,12 @@ export function CreateWorkloadDrawer() {
                         </label>
                         <input
                           id="wl-ci-password"
+                          ref={cloudInitPasswordRef}
                           data-testid="wl-ci-password-input"
                           type="password"
                           autoComplete="new-password"
-                          value={cloudInitPassword}
-                          onChange={(e) => setCloudInitPassword(e.target.value)}
+                          defaultValue=""
+                          onChange={(e) => setHasCloudInitPassword(e.target.value.length > 0)}
                           placeholder="Optional"
                           className="mono-telemetry h-7 w-full rounded-[4px] border border-[#27272a] bg-[#18181b] px-2 text-[12px] text-[#fafafa]"
                         />

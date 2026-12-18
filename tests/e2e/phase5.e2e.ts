@@ -39,6 +39,14 @@ interface Phase5MockState {
   abortedUploads: string[];
   createWorkloadCalls: Array<Record<string, unknown>>;
   delayNextUploadChunkMs: number;
+  delayNextAbortUploadMs: number;
+  failNextAbortUploadMessage: string;
+  failNextUrlImportMessage: string;
+  failNextCreateWorkloadMessage: string;
+  watchImagesScriptQueue: Array<{
+    frames: Array<Record<string, unknown>>;
+    clearImagesOnServe?: boolean;
+  }>;
   validateCalls: number;
   commitCalls: number;
   delayRev002Ms: number;
@@ -86,6 +94,11 @@ function createPhase5State(): Phase5MockState {
     abortedUploads: [],
     createWorkloadCalls: [],
     delayNextUploadChunkMs: 0,
+    delayNextAbortUploadMs: 0,
+    failNextAbortUploadMessage: "",
+    failNextUrlImportMessage: "",
+    failNextCreateWorkloadMessage: "",
+    watchImagesScriptQueue: [],
     validateCalls: 0,
     commitCalls: 0,
     delayRev002Ms: 0,
@@ -556,6 +569,17 @@ async function mountPhase5Mocks(browser: Browser, state: Phase5MockState) {
     }
     if (url.endsWith("WorkloadService/CreateWorkload")) {
       state.createWorkloadCalls.push(body);
+      if (state.failNextCreateWorkloadMessage) {
+        const failMsg = state.failNextCreateWorkloadMessage;
+        state.failNextCreateWorkloadMessage = "";
+        await route.fulfill({
+          status: 400,
+          headers: CORS_HEADERS,
+          contentType: "application/json",
+          body: JSON.stringify({ code: "aborted", message: failMsg }),
+        });
+        return;
+      }
       const wlName = String(body.name ?? "vm-created");
       const tenant = String(body.tenantId ?? reqTenant);
       const rawSpec = (body.spec as Record<string, unknown>) ?? {};
@@ -686,6 +710,22 @@ async function mountPhase5Mocks(browser: Browser, state: Phase5MockState) {
       return;
     }
     if (url.endsWith("ImageService/AbortImageUpload")) {
+      const delayMs = state.delayNextAbortUploadMs;
+      if (delayMs > 0) {
+        state.delayNextAbortUploadMs = 0;
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
+      if (state.failNextAbortUploadMessage) {
+        const failMsg = state.failNextAbortUploadMessage;
+        state.failNextAbortUploadMessage = "";
+        await route.fulfill({
+          status: 400,
+          headers: CORS_HEADERS,
+          contentType: "application/json",
+          body: JSON.stringify({ code: "aborted", message: failMsg }),
+        });
+        return;
+      }
       const imgId = String(body.imageId ?? "");
       state.abortedUploads.push(imgId);
       const img = state.images.find((i) => i.id === imgId);
@@ -705,6 +745,17 @@ async function mountPhase5Mocks(browser: Browser, state: Phase5MockState) {
       return;
     }
     if (url.endsWith("ImageService/CreateImageFromUrl")) {
+      if (state.failNextUrlImportMessage) {
+        const failMsg = state.failNextUrlImportMessage;
+        state.failNextUrlImportMessage = "";
+        await route.fulfill({
+          status: 400,
+          headers: CORS_HEADERS,
+          contentType: "application/json",
+          body: JSON.stringify({ code: "invalid_argument", message: failMsg }),
+        });
+        return;
+      }
       const rawUrl = String(body.sourceUrl ?? "");
       let cleanUrl = rawUrl;
       try {
@@ -937,10 +988,35 @@ async function mountPhase5Mocks(browser: Browser, state: Phase5MockState) {
       await ok({ plugins: [] });
       return;
     }
+    if (url.endsWith("ImageService/WatchImages")) {
+      const nextScript = state.watchImagesScriptQueue.shift();
+      if (nextScript) {
+        if (nextScript.clearImagesOnServe) {
+          state.images = [];
+        }
+        const parts = [
+          ...nextScript.frames.map((frame) => encodeConnectFrame(frame)),
+          encodeConnectEndFrame(),
+        ];
+        await route.fulfill({
+          status: 200,
+          headers: CORS_HEADERS,
+          contentType: "application/connect+json",
+          body: Buffer.concat(parts),
+        });
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        headers: CORS_HEADERS,
+        contentType: "application/connect+json",
+        body: encodeConnectEndFrame(),
+      });
+      return;
+    }
     if (
       url.endsWith("WorkloadService/WatchWorkloads") ||
-      url.endsWith("ActivityService/WatchActivities") ||
-      url.endsWith("ImageService/WatchImages")
+      url.endsWith("ActivityService/WatchActivities")
     ) {
       await route.fulfill({
         status: 200,
@@ -3299,5 +3375,242 @@ describe("Phase 6 Glance Image Repository & Cloud-Init E2E", () => {
     await screen.getByTestId("tx-mode-toggle").tap();
     await expect(drawer.getByTestId("cloudinit-staged-warning")).not.toBeVisible();
     await screen.getByTestId("tx-mode-toggle").tap();
+  });
+
+  test("Delayed AbortImageUpload preserves restarted upload cancel handle and reports cleanup failure", async ({
+    app,
+    screen,
+    browser,
+  }) => {
+    const localState = createPhase5State();
+    await mountPhase5Mocks(browser, localState);
+
+    await app.open("/");
+    await screen.getByRole("button", /^Images/).tap();
+    await screen.getByTestId("open-import-image-btn").tap();
+
+    const drawer = screen.getByTestId("import-image-drawer");
+    localState.delayNextUploadChunkMs = 300;
+    localState.delayNextAbortUploadMs = 450;
+    await drawer.getByTestId("upload-file-input").setInputFiles({
+      name: "first-cancel.qcow2",
+      mimeType: "application/octet-stream",
+      buffer: Buffer.alloc(5 * 1024 * 1024, 0x11),
+    });
+    await drawer.getByTestId("submit-upload-btn").tap();
+    await expect(drawer.getByTestId("cancel-upload-btn")).toBeVisible();
+    await drawer.getByTestId("cancel-upload-btn").tap();
+
+    localState.delayNextUploadChunkMs = 200;
+    await drawer.getByTestId("upload-file-input").setInputFiles({
+      name: "second-ok.qcow2",
+      mimeType: "application/octet-stream",
+      buffer: Buffer.alloc(5 * 1024 * 1024, 0x22),
+    });
+    await drawer.getByTestId("submit-upload-btn").tap();
+    await expect(drawer.getByTestId("cancel-upload-btn")).toBeVisible();
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    await drawer.waitFor({ state: "hidden" });
+
+    expect(localState.abortedUploads.length).toBeGreaterThanOrEqual(1);
+    const abortedId = localState.abortedUploads[0];
+    const secondChunks = localState.uploadChunks.filter((c) => c.imageId !== abortedId);
+    expect(secondChunks.length).toBe(2);
+    await expect(screen.getByText("second-ok")).toBeVisible();
+
+    await screen.getByTestId("open-import-image-btn").tap();
+    localState.delayNextUploadChunkMs = 300;
+    localState.failNextAbortUploadMessage = "Simulated server cleanup error";
+    await drawer.getByTestId("upload-file-input").setInputFiles({
+      name: "fail-cleanup.qcow2",
+      mimeType: "application/octet-stream",
+      buffer: Buffer.alloc(5 * 1024 * 1024, 0x33),
+    });
+    await drawer.getByTestId("submit-upload-btn").tap();
+    await expect(drawer.getByTestId("cancel-upload-btn")).toBeVisible();
+    await drawer.getByTestId("cancel-upload-btn").tap();
+    await expect(drawer.getByTestId("upload-error-banner")).toContainText("cleanup failed");
+    await expect(drawer.getByTestId("upload-error-banner")).not.toContainText("session cleaned up");
+  });
+
+  test("Failed URL import and catalog stream status never leak credentials or signature queries", async ({
+    app,
+    screen,
+    browser,
+  }) => {
+    const localState = createPhase5State();
+    localState.images = [
+      {
+        id: "img-leak-guard",
+        name: "signed-stream-img",
+        osFamily: "Ubuntu 24.04",
+        arch: "amd64",
+        format: 1,
+        sourceType: 2,
+        sourceRef: "https://user:secretCred@cdn.example.com/os.img?X-Amz-Signature=streamSig999",
+        storagePool: "ceph-nvme-block",
+        sizeBytes: "0",
+        virtualDiskGib: "10",
+        minDiskGib: "10",
+        status: 5,
+        progressPct: 0,
+        statusMessage: 'GET "https://user:secretCred@cdn.example.com/os.img?X-Amz-Signature=streamSig999": dial timeout',
+        sha256Checksum: "",
+        activeClones: 0,
+      },
+    ];
+    await mountPhase5Mocks(browser, localState);
+
+    await app.open("/");
+    await screen.getByRole("button", /^Images/).tap();
+    await expect(screen.getByTestId("image-row-img-leak-guard")).toBeVisible();
+
+    const rowDump = await browser.evaluate(() => ({
+      text: document.body.innerText,
+      html: document.body.innerHTML,
+    }));
+    expect(rowDump.text).not.toContain("secretCred");
+    expect(rowDump.text).not.toContain("streamSig999");
+    expect(rowDump.html).not.toContain("secretCred");
+    expect(rowDump.html).not.toContain("streamSig999");
+
+    await screen.getByTestId("open-import-image-btn").tap();
+    const drawer = screen.getByTestId("import-image-drawer");
+    await drawer.getByTestId("import-tab-url").tap();
+    localState.failNextUrlImportMessage =
+      'SSRF_BLOCKED_TARGET: Get "https://admin:pwLeak@s3.example.com/noble.qcow2?X-Amz-Signature=sigLeak777": blocked';
+    await drawer
+      .getByTestId("url-source-input")
+      .fill("https://admin:pwLeak@s3.example.com/noble.qcow2?X-Amz-Signature=sigLeak777");
+    await drawer.getByTestId("url-name-input").fill("bad-signed-img");
+    await drawer.getByTestId("submit-url-import-btn").tap();
+
+    await expect(drawer.getByTestId("url-error-banner")).toContainText("SSRF_BLOCKED_TARGET");
+    const errDump = await browser.evaluate(() => {
+      const clone = document.body.cloneNode(true) as HTMLElement;
+      clone.querySelectorAll('[data-testid="url-source-input"]').forEach((el) => el.remove());
+      return {
+        text: clone.innerText,
+        html: clone.innerHTML,
+      };
+    });
+    expect(errDump.text).not.toContain("pwLeak");
+    expect(errDump.text).not.toContain("sigLeak777");
+    expect(errDump.html).not.toContain("pwLeak");
+    expect(errDump.html).not.toContain("sigLeak777");
+  });
+
+  test("Cloud-Init password is cleared on panel collapse and RPC failure retry", async ({
+    app,
+    screen,
+    browser,
+  }) => {
+    const localState = createPhase5State();
+    localState.images = [
+      {
+        id: "img-ci-clear",
+        name: "ubuntu-ci-clear",
+        osFamily: "Ubuntu 24.04",
+        arch: "amd64",
+        format: 1,
+        sourceType: 1,
+        sourceRef: "",
+        storagePool: "ceph-nvme-block",
+        sizeBytes: "1073741824",
+        virtualDiskGib: "10",
+        minDiskGib: "10",
+        status: 4,
+        progressPct: 100,
+        statusMessage: "Ready",
+        sha256Checksum: "",
+        activeClones: 0,
+      },
+    ];
+    await mountPhase5Mocks(browser, localState);
+
+    await app.open("/");
+    await screen.getByRole("button", /^Images/).tap();
+    await screen.getByTestId("launch-vm-img-ci-clear").tap();
+
+    const drawer = screen.getByTestId("create-workload-drawer");
+    await drawer.getByLabel("Workload Name").fill("vm-ci-collapse");
+    await drawer.getByTestId("toggle-cloudinit-btn").tap();
+    await drawer.getByTestId("wl-ci-user-input").fill("ubuntu");
+    await drawer.getByTestId("wl-ci-password-input").fill("HiddenCollapsePW!1");
+    await drawer.getByTestId("toggle-cloudinit-btn").tap();
+    await drawer.getByRole("button", "Commit & Deploy").tap();
+    await drawer.waitFor({ state: "hidden" });
+
+    expect(localState.createWorkloadCalls.length).toBe(1);
+    expect(
+      (localState.createWorkloadCalls[0].cloudInitInput as Record<string, unknown>)?.password ?? ""
+    ).toBe("");
+
+    await screen.getByRole("button", "New Workload").tap();
+    await drawer.getByLabel("Workload Name").fill("vm-ci-retry");
+    await drawer.getByTestId("toggle-cloudinit-btn").tap();
+    await drawer.getByTestId("wl-ci-user-input").fill("arkops");
+    await drawer.getByTestId("wl-ci-password-input").fill("RetrySecretPW!2");
+    localState.failNextCreateWorkloadMessage = "Simulated server RPC failure";
+    await drawer.getByRole("button", "Commit & Deploy").tap();
+
+    await expect(drawer.getByTestId("create-workload-submit-error")).toContainText(
+      "Simulated server RPC failure"
+    );
+    await drawer.getByRole("button", "Commit & Deploy").tap();
+    await drawer.waitFor({ state: "hidden" });
+
+    expect(localState.createWorkloadCalls.length).toBe(3);
+    expect(
+      (localState.createWorkloadCalls[1].cloudInitInput as Record<string, unknown>)?.password
+    ).toBe("RetrySecretPW!2");
+    expect(
+      (localState.createWorkloadCalls[2].cloudInitInput as Record<string, unknown>)?.password ?? ""
+    ).toBe("");
+  });
+
+  test("WatchImages reconnect replaces catalog via empty snapshot sentinel when last image deleted", async ({
+    app,
+    screen,
+    browser,
+  }) => {
+    const lastImg = {
+      id: "img-last-1",
+      name: "ephemeral-img",
+      osFamily: "Alpine 3.20",
+      arch: "amd64",
+      format: 5,
+      sourceType: 3,
+      sourceRef: "ghcr.io/ark/alpine:3.20",
+      storagePool: "",
+      sizeBytes: "0",
+      virtualDiskGib: "10",
+      minDiskGib: "10",
+      status: 4,
+      progressPct: 100,
+      statusMessage: "Ready",
+      sha256Checksum: "",
+      activeClones: 0,
+    };
+    const localState = createPhase5State();
+    localState.images = [lastImg];
+    localState.watchImagesScriptQueue = [
+      {
+        frames: [{ eventType: 1, image: lastImg }, { eventType: 1 }],
+      },
+      {
+        frames: [{ eventType: 1 }],
+        clearImagesOnServe: true,
+      },
+    ];
+    await mountPhase5Mocks(browser, localState);
+
+    await app.open("/");
+    await screen.getByRole("button", /^Images/).tap();
+    await expect(screen.getByTestId("kpi-total-images")).toHaveText("1");
+    await expect(screen.getByTestId("image-row-img-last-1")).toBeVisible();
+
+    await expect(screen.getByTestId("kpi-total-images")).toHaveText("0", { timeout: 8000 });
+    await expect(screen.getByTestId("image-row-img-last-1")).not.toBeVisible();
   });
 });

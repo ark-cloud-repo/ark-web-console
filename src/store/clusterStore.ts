@@ -562,6 +562,20 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
         }
         const startEpoch = get().sessionEpoch;
         try {
+          let pendingSnapshot: CatalogImage[] | null = [];
+          const flushPendingSnapshot = () => {
+            if (pendingSnapshot === null) {
+              return;
+            }
+            const nextSnapshot = pendingSnapshot;
+            pendingSnapshot = null;
+            set((state) => {
+              if (state.sessionEpoch !== startEpoch || state.authRequired) {
+                return state;
+              }
+              return { images: nextSnapshot };
+            });
+          };
           for await (const msg of imageClient.watchImages(
             {},
             { signal: controller.signal }
@@ -573,17 +587,32 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
             ) {
               break;
             }
+            if (msg.eventType === WatchEventType.SNAPSHOT) {
+              if (msg.image) {
+                const incoming = msg.image;
+                if (pendingSnapshot === null) {
+                  pendingSnapshot = [];
+                }
+                const idx = pendingSnapshot.findIndex((i) => i.id === incoming.id);
+                if (idx >= 0) {
+                  pendingSnapshot[idx] = incoming;
+                } else {
+                  pendingSnapshot.push(incoming);
+                }
+              } else if (!msg.deletedId) {
+                flushPendingSnapshot();
+              }
+              continue;
+            }
+            if (pendingSnapshot !== null) {
+              flushPendingSnapshot();
+            }
             set((state) => {
               if (state.sessionEpoch !== startEpoch || state.authRequired) {
                 return state;
               }
               let next = state.images;
-              if (msg.eventType === WatchEventType.SNAPSHOT && msg.image) {
-                const exists = state.images.some((i) => i.id === msg.image?.id);
-                next = exists
-                  ? state.images.map((i) => (i.id === msg.image?.id ? msg.image : i))
-                  : [...state.images, msg.image];
-              } else if (msg.eventType === WatchEventType.UPSERT && msg.image) {
+              if (msg.eventType === WatchEventType.UPSERT && msg.image) {
                 const exists = state.images.some((i) => i.id === msg.image?.id);
                 next = exists
                   ? state.images.map((i) => (i.id === msg.image?.id ? msg.image : i))
@@ -593,6 +622,15 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
               }
               return { images: next };
             });
+          }
+          if (
+            !controller.signal.aborted &&
+            get().sessionEpoch === startEpoch &&
+            !get().authRequired &&
+            pendingSnapshot !== null &&
+            pendingSnapshot.length > 0
+          ) {
+            flushPendingSnapshot();
           }
         } catch {
           if (controller.signal.aborted) break;

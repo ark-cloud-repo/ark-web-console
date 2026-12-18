@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState, type DragEvent, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type DragEvent, type FormEvent } from "react";
 import {
   Download,
   Globe,
@@ -69,6 +69,48 @@ export function redactImageUrl(raw: string): string {
       .replace(/:\/\/[^/@]+@/, "://***@")
       .replace(/\?.*$/, "?redacted");
   }
+}
+
+export function redactUrlsInText(raw: string): string {
+  return raw
+    .replace(/https?:\/\/[^\s"'<>)]+/gi, (match) => redactImageUrl(match))
+    .replace(/([?&](?:token|sig|signature|x-amz-[^=\s]+|auth|key|password|secret)=[^\s&"'<>)]+)/gi, "[redacted-param]");
+}
+
+export function formatSafeImageError(err: unknown, fallback: string): string {
+  const raw = err instanceof Error ? err.message : fallback;
+  const rules: Array<[RegExp, string]> = [
+    [/SSRF_BLOCKED_TARGET/i, "SSRF_BLOCKED_TARGET: source URL targets a blocked or cluster-internal address."],
+    [/SSRF_PRIVATE_LAN_DISABLED/i, "SSRF_PRIVATE_LAN_DISABLED: private LAN image imports are disabled by server policy."],
+    [/SSRF_HTTP_NOT_ALLOWED/i, "SSRF_HTTP_NOT_ALLOWED: plain HTTP image URLs or HTTPS->HTTP downgrades are blocked."],
+    [/SSRF_TOO_MANY_REDIRECTS/i, "SSRF_TOO_MANY_REDIRECTS: image URL exceeded the maximum redirect hops."],
+    [/INVALID_IMAGE_URL/i, "INVALID_IMAGE_URL: enter a valid http(s) image source URL."],
+    [/HTTP_403\b/i, "HTTP_403: upstream image server denied access (403 Forbidden)."],
+    [/HTTP_404\b/i, "HTTP_404: image artifact not found on upstream server (404)."],
+    [/CHECKSUM_MISMATCH/i, "CHECKSUM_MISMATCH: image SHA-256 verification failed."],
+    [/IMAGE_IN_USE/i, "IMAGE_IN_USE: image still has active VM clones or references."],
+    [/INVALID_IMAGE_HEADER/i, "INVALID_IMAGE_HEADER: image header magic or virtual disk size validation failed."],
+    [/UPLOAD_BYTES_EXCEEDED/i, "UPLOAD_BYTES_EXCEEDED: image exceeds the maximum upload size limit."],
+    [/VIRTUAL_SIZE_EXCEEDS_DISK/i, "VIRTUAL_SIZE_EXCEEDS_DISK: image virtual size exceeds target PVC capacity."],
+    [/UPLOAD_SESSION_EXPIRED/i, "UPLOAD_SESSION_EXPIRED: upload session timed out; start a new upload."],
+    [/UNAUTHENTICATED/i, "UNAUTHENTICATED: operator session expired; sign in again."],
+    [/PERMISSION_DENIED/i, "PERMISSION_DENIED: you do not have permission for this image operation."],
+  ];
+  for (const [pattern, msg] of rules) {
+    if (pattern.test(raw)) {
+      return msg;
+    }
+  }
+  const cleaned = redactUrlsInText(raw).trim();
+  return cleaned || fallback;
+}
+
+interface ActiveUploadSession {
+  gen: number;
+  ctrl: AbortController;
+  cancelRequested: boolean;
+  session: { imageId: string; token: string } | null;
+  abortPromise: Promise<{ cleaned: boolean; errorMsg?: string }> | null;
 }
 
 function inferFormatFromFilename(fileName: string): ImageFormat | null {
@@ -202,11 +244,54 @@ export function ImagesView() {
   const [uploadTotalBytes, setUploadTotalBytes] = useState(0);
   const [uploadActive, setUploadActive] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
-  const abortSessionRef = useRef<{ imageId: string; token: string } | null>(null);
-  const cancelRequestedRef = useRef(false);
-  const uploadAbortCtrlRef = useRef<AbortController | null>(null);
+  const activeUploadRef = useRef<ActiveUploadSession | null>(null);
   const uploadGenRef = useRef(0);
   const lastInferredNameRef = useRef("");
+
+  const isCurrentSession = (sess: ActiveUploadSession | null) =>
+    Boolean(sess && activeUploadRef.current === sess && uploadGenRef.current === sess.gen);
+
+  const abortSessionOnce = (
+    sess: ActiveUploadSession,
+    reason: string
+  ): Promise<{ cleaned: boolean; errorMsg?: string }> => {
+    sess.cancelRequested = true;
+    sess.ctrl.abort();
+    if (!sess.session) {
+      return Promise.resolve({ cleaned: true });
+    }
+    if (!sess.abortPromise) {
+      const { imageId, token } = sess.session;
+      sess.abortPromise = imageClient
+        .abortImageUpload({
+          imageId,
+          uploadSessionToken: token,
+          reason,
+        })
+        .then((res) => {
+          if (res.image) {
+            upsertCatalogImage(res.image);
+          }
+          return { cleaned: true as const };
+        })
+        .catch((err) => ({
+          cleaned: false as const,
+          errorMsg: formatSafeImageError(err, "Upload session cleanup failed"),
+        }));
+    }
+    return sess.abortPromise;
+  };
+
+  useEffect(() => {
+    return () => {
+      const active = activeUploadRef.current;
+      activeUploadRef.current = null;
+      uploadGenRef.current += 1;
+      if (active) {
+        void abortSessionOnce(active, "View unmounted");
+      }
+    };
+  }, []);
 
   const [urlInput, setUrlInput] = useState("");
   const [urlName, setUrlName] = useState("");
@@ -249,7 +334,7 @@ export function ImagesView() {
       return (
         img.name.toLowerCase().includes(q) ||
         img.osFamily.toLowerCase().includes(q) ||
-        img.sourceRef.toLowerCase().includes(q) ||
+        redactImageUrl(img.sourceRef).toLowerCase().includes(q) ||
         img.storagePool.toLowerCase().includes(q)
       );
     });
@@ -309,15 +394,26 @@ export function ImagesView() {
     setUploadProgressPct(0);
     setUploadBytesSent(0);
     setUploadTotalBytes(uploadFile.size);
-    cancelRequestedRef.current = false;
-    abortSessionRef.current = null;
+    const prev = activeUploadRef.current;
+    if (prev) {
+      void abortSessionOnce(prev, "Superseded by new upload");
+    }
     const gen = ++uploadGenRef.current;
-    uploadAbortCtrlRef.current?.abort();
     const ctrl = new AbortController();
-    uploadAbortCtrlRef.current = ctrl;
+    const currentSess: ActiveUploadSession = {
+      gen,
+      ctrl,
+      cancelRequested: false,
+      session: null,
+      abortPromise: null,
+    };
+    activeUploadRef.current = currentSess;
 
     try {
       const checksum = uploadChecksum.trim() || (await computeSha256Hex(uploadFile));
+      if (!isCurrentSession(currentSess) || currentSess.cancelRequested || ctrl.signal.aborted) {
+        throw new Error("UPLOAD_ABORTED");
+      }
       const initRes = await imageClient.initImageUpload(
         {
           name: uploadName.trim() || uploadFile.name,
@@ -331,16 +427,17 @@ export function ImagesView() {
         },
         { signal: ctrl.signal }
       );
-      if (uploadGenRef.current !== gen || ctrl.signal.aborted) {
-        throw new Error("UPLOAD_ABORTED");
-      }
-
       const imageId = initRes.image?.id ?? "";
       const token = initRes.uploadSessionToken;
+      if (imageId && token) {
+        currentSess.session = { imageId, token };
+      }
+      if (!isCurrentSession(currentSess) || currentSess.cancelRequested || ctrl.signal.aborted) {
+        throw new Error("UPLOAD_ABORTED");
+      }
       if (initRes.image) {
         upsertCatalogImage(initRes.image);
       }
-      abortSessionRef.current = { imageId, token };
 
       const maxChunk = Number(initRes.maxChunkBytes || CHUNK_SIZE_BYTES);
       const chunkSize = Math.max(1024, Math.min(CHUNK_SIZE_BYTES, maxChunk));
@@ -348,12 +445,12 @@ export function ImagesView() {
       let offset = 0;
       let seq = 0;
       while (offset < uploadFile.size) {
-        if (cancelRequestedRef.current || ctrl.signal.aborted || uploadGenRef.current !== gen) {
+        if (!isCurrentSession(currentSess) || currentSess.cancelRequested || ctrl.signal.aborted) {
           throw new Error("UPLOAD_ABORTED");
         }
         const end = Math.min(uploadFile.size, offset + chunkSize);
         const sliceBuf = await uploadFile.slice(offset, end).arrayBuffer();
-        if (cancelRequestedRef.current || ctrl.signal.aborted || uploadGenRef.current !== gen) {
+        if (!isCurrentSession(currentSess) || currentSess.cancelRequested || ctrl.signal.aborted) {
           throw new Error("UPLOAD_ABORTED");
         }
         const chunkRes = await imageClient.uploadImageChunk(
@@ -366,7 +463,7 @@ export function ImagesView() {
           },
           { signal: ctrl.signal }
         );
-        if (uploadGenRef.current !== gen || ctrl.signal.aborted) {
+        if (!isCurrentSession(currentSess) || currentSess.cancelRequested || ctrl.signal.aborted) {
           throw new Error("UPLOAD_ABORTED");
         }
         offset = end;
@@ -377,7 +474,7 @@ export function ImagesView() {
         );
       }
 
-      if (cancelRequestedRef.current || ctrl.signal.aborted || uploadGenRef.current !== gen) {
+      if (!isCurrentSession(currentSess) || currentSess.cancelRequested || ctrl.signal.aborted) {
         throw new Error("UPLOAD_ABORTED");
       }
 
@@ -391,15 +488,14 @@ export function ImagesView() {
         },
         { signal: ctrl.signal }
       );
-      if (uploadGenRef.current !== gen) {
+      if (!isCurrentSession(currentSess) || currentSess.cancelRequested) {
         return;
       }
       if (doneRes.image) {
         upsertCatalogImage(doneRes.image);
       }
       applyMutationReceipt(doneRes.receipt);
-      abortSessionRef.current = null;
-      uploadAbortCtrlRef.current = null;
+      activeUploadRef.current = null;
       lastInferredNameRef.current = "";
       setUploadActive(false);
       setUploadFile(null);
@@ -409,53 +505,44 @@ export function ImagesView() {
       setDrawerOpen(false);
       await refreshAll();
     } catch (err) {
-      if (uploadGenRef.current !== gen) {
+      if (!isCurrentSession(currentSess)) {
         return;
       }
-      const activeSess = abortSessionRef.current;
-      if (cancelRequestedRef.current && activeSess) {
-        try {
-          const aborted = await imageClient.abortImageUpload({
-            imageId: activeSess.imageId,
-            uploadSessionToken: activeSess.token,
-            reason: "Cancelled in web console",
-          });
-          if (aborted.image) {
-            upsertCatalogImage(aborted.image);
-          }
-        } catch {
+      if (currentSess.cancelRequested || ctrl.signal.aborted) {
+        const cleanup = await abortSessionOnce(currentSess, "Cancelled in web console");
+        if (!isCurrentSession(currentSess)) {
+          return;
         }
+        activeUploadRef.current = null;
+        setUploadActive(false);
+        setUploadProgressPct(0);
+        setUploadBytesSent(0);
+        setUploadError(
+          cleanup.cleaned
+            ? "Upload cancelled and session cleaned up."
+            : `Upload cancelled locally, but session cleanup failed: ${cleanup.errorMsg ?? "unknown error"}`
+        );
+        return;
       }
-      abortSessionRef.current = null;
-      uploadAbortCtrlRef.current = null;
+      activeUploadRef.current = null;
       setUploadActive(false);
       setUploadProgressPct(0);
       setUploadBytesSent(0);
-      if (!cancelRequestedRef.current && !ctrl.signal.aborted) {
-        setUploadError(err instanceof Error ? err.message : "Image upload failed");
-      }
+      setUploadError(formatSafeImageError(err, "Image upload failed"));
     }
   };
 
   const handleCancelActiveUpload = async () => {
-    cancelRequestedRef.current = true;
-    uploadAbortCtrlRef.current?.abort();
-    uploadAbortCtrlRef.current = null;
-    const sess = abortSessionRef.current;
-    if (sess) {
-      try {
-        const res = await imageClient.abortImageUpload({
-          imageId: sess.imageId,
-          uploadSessionToken: sess.token,
-          reason: "Cancelled by operator",
-        });
-        if (res.image) {
-          upsertCatalogImage(res.image);
-        }
-      } catch {
-      }
-      abortSessionRef.current = null;
+    const sess = activeUploadRef.current;
+    if (!sess) {
+      setUploadActive(false);
+      setUploadProgressPct(0);
+      setUploadBytesSent(0);
+      return;
     }
+    const cancelGen = sess.gen;
+    const cleanupPromise = abortSessionOnce(sess, "Cancelled by operator");
+    activeUploadRef.current = null;
     if (uploadName === lastInferredNameRef.current) {
       setUploadName("");
       lastInferredNameRef.current = "";
@@ -463,7 +550,17 @@ export function ImagesView() {
     setUploadActive(false);
     setUploadProgressPct(0);
     setUploadBytesSent(0);
-    setUploadError("Upload cancelled and session cleaned up.");
+    setUploadError("Cancelling upload...");
+
+    const cleanup = await cleanupPromise;
+    if (uploadGenRef.current !== cancelGen || activeUploadRef.current !== null) {
+      return;
+    }
+    setUploadError(
+      cleanup.cleaned
+        ? "Upload cancelled and session cleaned up."
+        : `Upload cancelled locally, but session cleanup failed: ${cleanup.errorMsg ?? "unknown error"}`
+    );
   };
 
   const handleUrlImport = async (event: FormEvent) => {
@@ -501,7 +598,7 @@ export function ImagesView() {
       setDrawerOpen(false);
       await refreshAll();
     } catch (err) {
-      setUrlError(err instanceof Error ? err.message : "URL import failed");
+      setUrlError(formatSafeImageError(err, "URL import failed"));
     } finally {
       setUrlSubmitting(false);
     }
@@ -532,7 +629,7 @@ export function ImagesView() {
       setDrawerOpen(false);
       await refreshAll();
     } catch (err) {
-      setOciError(err instanceof Error ? err.message : "OCI registration failed");
+      setOciError(formatSafeImageError(err, "OCI registration failed"));
     } finally {
       setOciSubmitting(false);
     }
@@ -555,7 +652,7 @@ export function ImagesView() {
       setDeleteTarget(null);
       await refreshAll();
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : "Delete image failed");
+      setActionError(formatSafeImageError(err, "Delete image failed"));
       setDeleteTarget(null);
     } finally {
       setDeletePending(false);
@@ -793,7 +890,7 @@ export function ImagesView() {
                       </span>
                       {img.statusMessage ? (
                         <div className="mt-0.5 max-w-[180px] truncate text-[10px] text-[#7f848e]">
-                          {img.statusMessage}
+                          {redactUrlsInText(img.statusMessage)}
                         </div>
                       ) : null}
                     </td>
@@ -1190,6 +1287,7 @@ export function ImagesView() {
                 {urlError ? (
                   <div
                     role="alert"
+                    data-testid="url-error-banner"
                     className="rounded-[4px] border border-[#e06c75]/50 bg-[#e06c75]/10 px-3 py-2 text-[12px] text-[#e06c75]"
                   >
                     {urlError}
