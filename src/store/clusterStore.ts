@@ -72,7 +72,6 @@ export interface ClusterState {
   auditModalOpen: boolean;
   quickJumperOpen: boolean;
   upgradeTargetNode: string | null;
-  launchImagePresetId: string | null;
   createWorkloadOpen: boolean;
   createSubnetOpen: boolean;
   createVolumeOpen: boolean;
@@ -91,7 +90,6 @@ export interface ClusterState {
   setAuditModalOpen: (open: boolean) => void;
   setQuickJumperOpen: (open: boolean) => void;
   setUpgradeTargetNode: (nodeName: string | null) => void;
-  setLaunchImagePresetId: (imageId: string | null) => void;
   upsertCatalogImage: (img: CatalogImage) => void;
   removeCatalogImage: (imageId: string) => void;
   setCreateWorkloadOpen: (open: boolean) => void;
@@ -125,7 +123,6 @@ function sessionResetState(
     auditModalOpen: false,
     quickJumperOpen: false,
     upgradeTargetNode: null,
-    launchImagePresetId: null,
     createWorkloadOpen: false,
     createSubnetOpen: false,
     createVolumeOpen: false,
@@ -213,7 +210,6 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
   auditModalOpen: false,
   quickJumperOpen: false,
   upgradeTargetNode: null,
-  launchImagePresetId: null,
   createWorkloadOpen: false,
   createSubnetOpen: false,
   createVolumeOpen: false,
@@ -269,7 +265,6 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
   setAuditModalOpen: (open) => set({ auditModalOpen: open }),
   setQuickJumperOpen: (open) => set({ quickJumperOpen: open }),
   setUpgradeTargetNode: (nodeName) => set({ upgradeTargetNode: nodeName }),
-  setLaunchImagePresetId: (imageId) => set({ launchImagePresetId: imageId }),
   upsertCatalogImage: (img) =>
     set((state) => {
       const exists = state.images.some((cur) => cur.id === img.id);

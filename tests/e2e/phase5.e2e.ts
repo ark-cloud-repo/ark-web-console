@@ -3634,4 +3634,42 @@ describe("Phase 6 Glance Image Catalog UI E2E", () => {
     );
     await expect(drawer.getByTestId("upload-error-banner")).not.toContainText("session cleaned up");
   });
+
+  test("Images catalog W1 does not expose Launch VM action or open workload drawer from READY row", async ({
+    app,
+    screen,
+    browser,
+  }) => {
+    const localState = createPhase5State();
+    localState.images = [
+      {
+        id: "img-ubuntu-2404",
+        name: "ubuntu-2404-golden",
+        osFamily: "Ubuntu 24.04",
+        arch: "amd64",
+        format: 1,
+        sourceType: 1,
+        sourceRef: "",
+        storagePool: "ceph-nvme-block",
+        sizeBytes: "2147483648",
+        virtualDiskGib: "10",
+        minDiskGib: "10",
+        status: 4,
+        progressPct: 100,
+        statusMessage: "Ready",
+        sha256Checksum: "abc",
+        activeClones: 0,
+      },
+    ];
+    await mountPhase5Mocks(browser, localState);
+
+    await app.open("/");
+    await screen.getByRole("button", /^Images/).tap();
+    const readyRow = screen.getByTestId("image-row-img-ubuntu-2404");
+    await expect(readyRow).toBeVisible();
+    await expect(readyRow).toContainText("Ready");
+    await expect(screen.getByTestId("launch-vm-img-ubuntu-2404")).toHaveCount(0);
+    await expect(screen.getByRole("button", { name: /Launch VM/i })).toHaveCount(0);
+    await expect(screen.getByTestId("create-workload-drawer")).toHaveCount(0);
+  });
 });
