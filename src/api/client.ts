@@ -9,6 +9,7 @@ import {
   ActivityService,
   TimeMachineService,
 } from "@ark/proto/ark/v1/activity_pb";
+import { ImageService } from "@ark/proto/ark/v1/image_pb";
 import {
   NetworkDiagnosticsService,
   NetworkService,
@@ -244,6 +245,7 @@ export const transport = createConnectTransport({
 });
 
 export const workloadClient = createClient(WorkloadService, transport);
+export const imageClient = createClient(ImageService, transport);
 export const networkClient = createClient(NetworkService, transport);
 export const networkDiagnosticsClient = createClient(NetworkDiagnosticsService, transport);
 export const patchBayClient = createClient(PatchBayService, transport);

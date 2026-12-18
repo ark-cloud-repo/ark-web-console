@@ -10,6 +10,7 @@ import { SingleNodeUpgradeModal } from "./components/SingleNodeUpgradeModal";
 import { AppShell } from "./shell/AppShell";
 import { useClusterStore } from "./store/clusterStore";
 import { ExtensionView } from "./views/ExtensionView";
+import { ImagesView } from "./views/ImagesView";
 import { NetworksView } from "./views/NetworksView";
 import { NodesView } from "./views/NodesView";
 import { StorageView } from "./views/StorageView";
@@ -61,6 +62,7 @@ export function App() {
 
   const renderMainView = () => {
     if (activeNav === "workloads") return <WorkloadsView />;
+    if (activeNav === "images") return <ImagesView />;
     if (activeNav === "networks") return <NetworksView />;
     if (activeNav === "storage") return <StorageView />;
     if (activeNav === "nodes") return <NodesView />;

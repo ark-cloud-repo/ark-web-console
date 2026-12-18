@@ -27,6 +27,7 @@ interface Phase5MockState {
   headRev: string;
   headRevByTenant: Record<string, string>;
   workloads: Array<Record<string, unknown>>;
+  images: Array<Record<string, unknown>>;
   vpcs: Array<Record<string, unknown>>;
   subnets: Array<Record<string, unknown>>;
   volumes: Array<Record<string, unknown>>;
@@ -34,6 +35,10 @@ interface Phase5MockState {
   lastCommitPayload: Record<string, unknown> | null;
   lastValidatePayload: Record<string, unknown> | null;
   lastRewirePayload: Record<string, unknown> | null;
+  uploadChunks: Array<Record<string, unknown>>;
+  abortedUploads: string[];
+  createWorkloadCalls: Array<Record<string, unknown>>;
+  delayNextUploadChunkMs: number;
   validateCalls: number;
   commitCalls: number;
   delayRev002Ms: number;
@@ -76,6 +81,11 @@ function createPhase5State(): Phase5MockState {
     lastCommitPayload: null,
     lastValidatePayload: null,
     lastRewirePayload: null,
+    images: [],
+    uploadChunks: [],
+    abortedUploads: [],
+    createWorkloadCalls: [],
+    delayNextUploadChunkMs: 0,
     validateCalls: 0,
     commitCalls: 0,
     delayRev002Ms: 0,
@@ -544,6 +554,251 @@ async function mountPhase5Mocks(browser: Browser, state: Phase5MockState) {
       });
       return;
     }
+    if (url.endsWith("WorkloadService/CreateWorkload")) {
+      state.createWorkloadCalls.push(body);
+      const wlName = String(body.name ?? "vm-created");
+      const tenant = String(body.tenantId ?? reqTenant);
+      const rawSpec = (body.spec as Record<string, unknown>) ?? {};
+      const ciIn = (body.cloudInitInput as Record<string, unknown> | undefined) ?? undefined;
+      const newWl = {
+        id: `wl-${wlName}`,
+        tenantId: tenant,
+        name: wlName,
+        kind: 1,
+        status: 2,
+        statusDetail: "Running",
+        nodeName: String(body.targetNode ?? "ark-node-01"),
+        spec: {
+          ...rawSpec,
+          ...(ciIn
+            ? {
+                cloudInit: {
+                  username: String(ciIn.username ?? "ubuntu"),
+                  secretName: `${wlName}-cloudinit-v1-abcd`,
+                  passwordConfigured: Boolean(ciIn.password),
+                  sshAuthorizedKeys: ciIn.sshAuthorizedKeys ?? [],
+                },
+              }
+            : {}),
+        },
+        telemetry: {
+          cpuPercent: 4.0,
+          memoryUsedMib: "256",
+          diskIops: "20",
+          netRxBps: "1024",
+          netTxBps: "1024",
+        },
+        revision: { id: state.headRev, committedAt: new Date().toISOString() },
+        relations: {
+          vpcId: "vpc-prod",
+          subnetId: String(
+            ((rawSpec.nics as Array<Record<string, unknown>>)?.[0]?.subnetId as string) ||
+              "sub-prod"
+          ),
+          nodeId: String(body.targetNode ?? "ark-node-01"),
+          volumeIds: [],
+        },
+      };
+      state.workloads.push(newWl);
+      await ok({
+        workload: newWl,
+        receipt: {
+          revision: { id: state.headRev, committedAt: new Date().toISOString() },
+          timing: { preflightUs: 45, dryRunMs: 3, reconcileMs: 5 },
+          activityId: `act-cw-${Date.now()}`,
+        },
+      });
+      return;
+    }
+    if (url.endsWith("ImageService/ListImages")) {
+      await ok({ images: state.images });
+      return;
+    }
+    if (url.endsWith("ImageService/InitImageUpload")) {
+      const id = `img-up-${state.images.length + 1}`;
+      const img = {
+        id,
+        name: String(body.name ?? "uploaded-image"),
+        osFamily: String(body.osFamily ?? "Ubuntu"),
+        arch: String(body.arch ?? "amd64"),
+        format: Number(body.format ?? 1),
+        sourceType: 1,
+        sourceRef: "",
+        storagePool: String(body.storagePool ?? "ceph-nvme-block"),
+        sizeBytes: String(body.expectedSizeBytes ?? "0"),
+        virtualDiskGib: String(body.virtualDiskGib || "10"),
+        minDiskGib: String(body.virtualDiskGib || "10"),
+        status: 1,
+        progressPct: 0,
+        statusMessage: "Pending upload stream",
+        sha256Checksum: String(body.sha256Checksum ?? ""),
+        activeClones: 0,
+      };
+      state.images.push(img);
+      await ok({
+        image: img,
+        uploadSessionToken: `tok-${id}`,
+        maxUploadBytes: "10737418240",
+        maxChunkBytes: 4194304,
+      });
+      return;
+    }
+    if (url.endsWith("ImageService/UploadImageChunk")) {
+      const seq = Number(body.sequenceNumber ?? 0);
+      if (state.delayNextUploadChunkMs > 0) {
+        const delay = state.delayNextUploadChunkMs;
+        state.delayNextUploadChunkMs = 0;
+        await new Promise((resolve) => setTimeout(resolve, delay));
+      }
+      state.uploadChunks.push({
+        imageId: body.imageId,
+        sequenceNumber: seq,
+        byteOffset: body.byteOffset,
+      });
+      const offset = Number(body.byteOffset ?? 0);
+      try {
+        await ok({
+          bytesReceived: String(offset + 4194304),
+          nextSequenceNumber: String(seq + 1),
+          progressPct: 50,
+        });
+      } catch {
+      }
+      return;
+    }
+    if (url.endsWith("ImageService/CompleteImageUpload")) {
+      const imgId = String(body.imageId ?? "");
+      const img = state.images.find((i) => i.id === imgId);
+      if (img) {
+        img.status = 4;
+        img.progressPct = 100;
+        img.statusMessage = "DataSource ready";
+        if (body.sha256Checksum) img.sha256Checksum = String(body.sha256Checksum);
+      }
+      await ok({
+        image: img,
+        receipt: {
+          revision: { id: state.headRev, committedAt: new Date().toISOString() },
+          timing: { preflightUs: 25, dryRunMs: 1, reconcileMs: 1 },
+          activityId: `act-up-${Date.now()}`,
+        },
+      });
+      return;
+    }
+    if (url.endsWith("ImageService/AbortImageUpload")) {
+      const imgId = String(body.imageId ?? "");
+      state.abortedUploads.push(imgId);
+      const img = state.images.find((i) => i.id === imgId);
+      if (img) {
+        img.status = 5;
+        img.progressPct = 0;
+        img.statusMessage = String(body.reason ?? "Aborted");
+      }
+      await ok({
+        image: img,
+        receipt: {
+          revision: { id: state.headRev, committedAt: new Date().toISOString() },
+          timing: { preflightUs: 10, dryRunMs: 1, reconcileMs: 1 },
+          activityId: `act-abort-${Date.now()}`,
+        },
+      });
+      return;
+    }
+    if (url.endsWith("ImageService/CreateImageFromUrl")) {
+      const rawUrl = String(body.sourceUrl ?? "");
+      let cleanUrl = rawUrl;
+      try {
+        const u = new URL(rawUrl);
+        u.username = "";
+        u.password = "";
+        u.search = "";
+        u.hash = "";
+        cleanUrl = u.toString();
+      } catch {
+      }
+      const id = `img-url-${state.images.length + 1}`;
+      const img = {
+        id,
+        name: String(body.name ?? "url-image"),
+        osFamily: String(body.osFamily ?? "Ubuntu"),
+        arch: String(body.arch ?? "amd64"),
+        format: Number(body.format ?? 1),
+        sourceType: 2,
+        sourceRef: cleanUrl,
+        storagePool: String(body.storagePool ?? "ceph-nvme-block"),
+        sizeBytes: "104857600",
+        virtualDiskGib: String(body.virtualDiskGib || "10"),
+        minDiskGib: String(body.virtualDiskGib || "10"),
+        status: 4,
+        progressPct: 100,
+        statusMessage: "URL import ready",
+        sha256Checksum: String(body.sha256Checksum ?? ""),
+        activeClones: 0,
+      };
+      state.images.push(img);
+      await ok({
+        image: img,
+        receipt: {
+          revision: { id: state.headRev, committedAt: new Date().toISOString() },
+          timing: { preflightUs: 25, dryRunMs: 1, reconcileMs: 1 },
+          activityId: `act-url-${Date.now()}`,
+        },
+      });
+      return;
+    }
+    if (url.endsWith("ImageService/RegisterOciImage")) {
+      const id = `img-oci-${state.images.length + 1}`;
+      const img = {
+        id,
+        name: String(body.name ?? "oci-image"),
+        osFamily: String(body.osFamily ?? "Ubuntu"),
+        arch: String(body.arch ?? "amd64"),
+        format: 5,
+        sourceType: 3,
+        sourceRef: String(body.ociRef ?? ""),
+        storagePool: "",
+        sizeBytes: "0",
+        virtualDiskGib: String(body.minDiskGib || "10"),
+        minDiskGib: String(body.minDiskGib || "10"),
+        status: 4,
+        progressPct: 100,
+        statusMessage: "OCI registry reference ready",
+        sha256Checksum: "",
+        activeClones: 0,
+      };
+      state.images.push(img);
+      await ok({
+        image: img,
+        receipt: {
+          revision: { id: state.headRev, committedAt: new Date().toISOString() },
+          timing: { preflightUs: 20, dryRunMs: 1, reconcileMs: 1 },
+          activityId: `act-oci-${Date.now()}`,
+        },
+      });
+      return;
+    }
+    if (url.endsWith("ImageService/DeleteImage")) {
+      const id = String(body.id ?? "");
+      const idx = state.images.findIndex((i) => i.id === id);
+      if (idx >= 0 && Number(state.images[idx].activeClones ?? 0) > 0) {
+        await route.fulfill({
+          status: 400,
+          headers: CORS_HEADERS,
+          contentType: "application/json",
+          body: JSON.stringify({ code: "failed_precondition", message: "IMAGE_IN_USE: active clones exist" }),
+        });
+        return;
+      }
+      if (idx >= 0) state.images.splice(idx, 1);
+      await ok({
+        receipt: {
+          revision: { id: state.headRev, committedAt: new Date().toISOString() },
+          timing: { preflightUs: 15, dryRunMs: 1, reconcileMs: 1 },
+          activityId: `act-delimg-${Date.now()}`,
+        },
+      });
+      return;
+    }
     if (url.endsWith("WorkloadService/OpenConsoleTicket")) {
       const delayMs = state.delayNextConsoleTicketMs;
       const fail401 = state.failNextConsoleTicket401;
@@ -602,6 +857,7 @@ async function mountPhase5Mocks(browser: Browser, state: Phase5MockState) {
       return;
     }
     if (url.endsWith("StorageService/ListVolumes")) {
+      const reqTenant = String(body.tenantId || "prod-core");
       await ok({
         volumes: state.volumes.filter((v) => String(v.tenantId || "prod-core") === reqTenant),
       });
@@ -683,7 +939,8 @@ async function mountPhase5Mocks(browser: Browser, state: Phase5MockState) {
     }
     if (
       url.endsWith("WorkloadService/WatchWorkloads") ||
-      url.endsWith("ActivityService/WatchActivities")
+      url.endsWith("ActivityService/WatchActivities") ||
+      url.endsWith("ImageService/WatchImages")
     ) {
       await route.fulfill({
         status: 200,
@@ -2729,5 +2986,318 @@ describe("Ark Phase 5 UX Console", () => {
     ) ?? {};
     const nics = (committedSpec.nics as Array<Record<string, unknown>>) ?? [];
     expect(nics[0]?.subnet_id).toBe("sub-b");
+  });
+});
+
+describe("Phase 6 Glance Image Repository & Cloud-Init E2E", () => {
+  test("Images KPIs are filter-independent and URL redaction + OCI preset registration work", async ({
+    app,
+    screen,
+    browser,
+  }) => {
+    const localState = createPhase5State();
+    localState.images = [
+      {
+        id: "img-ubuntu-seeded",
+        name: "ubuntu-2404-golden",
+        osFamily: "Ubuntu 24.04",
+        arch: "amd64",
+        format: 1,
+        sourceType: 1,
+        sourceRef: "",
+        storagePool: "ceph-nvme-block",
+        sizeBytes: "2147483648",
+        virtualDiskGib: "10",
+        minDiskGib: "10",
+        status: 4,
+        progressPct: 100,
+        statusMessage: "DataSource ready",
+        sha256Checksum: "abc",
+        activeClones: 2,
+      },
+      {
+        id: "img-failed-seeded",
+        name: "fedora-broken",
+        osFamily: "Fedora 40",
+        arch: "amd64",
+        format: 4,
+        sourceType: 2,
+        sourceRef: "https://mirror.example.com/fedora.iso",
+        storagePool: "ceph-nvme-block",
+        sizeBytes: "0",
+        virtualDiskGib: "4",
+        minDiskGib: "4",
+        status: 5,
+        progressPct: 0,
+        statusMessage: "SSRF blocked",
+        sha256Checksum: "",
+        activeClones: 0,
+      },
+    ];
+    await mountPhase5Mocks(browser, localState);
+
+    await app.open("/");
+    await screen.getByRole("button", /^Images/).tap();
+    await expect(screen.getByTestId("images-view")).toBeVisible();
+
+    await expect(screen.getByTestId("kpi-total-images")).toHaveText("2");
+    await expect(screen.getByTestId("kpi-ready-images")).toHaveText("1");
+    await expect(screen.getByTestId("kpi-inflight-images")).toHaveText("0");
+    await expect(screen.getByTestId("kpi-cloned-vms")).toHaveText("2");
+
+    await screen.getByLabel("Filter images").fill("fedora");
+    await expect(screen.getByTestId("image-row-img-failed-seeded")).toBeVisible();
+    await expect(screen.getByTestId("kpi-total-images")).toHaveText("2");
+    await expect(screen.getByTestId("kpi-ready-images")).toHaveText("1");
+    await screen.getByLabel("Filter images").fill("");
+
+    await screen.getByTestId("open-import-image-btn").tap();
+    const drawer = screen.getByTestId("import-image-drawer");
+    await expect(drawer).toBeVisible();
+
+    await drawer.getByTestId("import-tab-url").tap();
+    await drawer
+      .getByTestId("url-source-input")
+      .fill("https://user:secretpass@images.example.com/noble.qcow2?token=secret123");
+    await expect(drawer.getByTestId("url-redacted-preview")).toContainText(
+      "https://images.example.com/noble.qcow2?redacted"
+    );
+    await expect(drawer.getByTestId("url-redacted-preview")).not.toContainText("secretpass");
+    await drawer.getByTestId("url-name-input").fill("ubuntu-noble-url");
+    await drawer.getByTestId("submit-url-import-btn").tap();
+    await drawer.waitFor({ state: "hidden" });
+
+    await expect(screen.getByText("ubuntu-noble-url")).toBeVisible();
+
+    await screen.getByTestId("open-import-image-btn").tap();
+    await screen.getByTestId("import-tab-oci").tap();
+    await screen.getByTestId("oci-preset-alpine-320-oci").tap();
+    await screen.getByTestId("submit-oci-btn").tap();
+    await expect(screen.getByText("alpine-320-oci")).toBeVisible();
+  });
+
+  test("Chunked 4 MiB upload rejects bad extensions, supports Cancel Upload abort, and completes multi-chunk upload", async ({
+    app,
+    screen,
+    browser,
+  }) => {
+    const localState = createPhase5State();
+    await mountPhase5Mocks(browser, localState);
+
+    await app.open("/");
+    await screen.getByRole("button", /^Images/).tap();
+    await screen.getByTestId("open-import-image-btn").tap();
+    const drawer = screen.getByTestId("import-image-drawer");
+
+    await drawer.getByTestId("upload-file-input").setInputFiles({
+      name: "not-an-image.txt",
+      mimeType: "text/plain",
+      buffer: Buffer.from("invalid"),
+    });
+    await expect(drawer.getByTestId("upload-error-banner")).toContainText(
+      "Unsupported file extension"
+    );
+
+    localState.delayNextUploadChunkMs = 250;
+    await drawer.getByTestId("upload-file-input").setInputFiles({
+      name: "cancel-me.qcow2",
+      mimeType: "application/octet-stream",
+      buffer: Buffer.alloc(5 * 1024 * 1024, 0x41),
+    });
+    await drawer.getByTestId("submit-upload-btn").tap();
+    await expect(drawer.getByTestId("cancel-upload-btn")).toBeVisible();
+    await drawer.getByTestId("cancel-upload-btn").tap();
+    expect(localState.abortedUploads.length).toBeGreaterThanOrEqual(1);
+    await expect(drawer.getByTestId("upload-error-banner")).toContainText("Upload cancelled");
+
+    const cancelledImgId = localState.abortedUploads[0];
+    await drawer.getByTestId("upload-file-input").setInputFiles({
+      name: "ubuntu-5m.qcow2",
+      mimeType: "application/octet-stream",
+      buffer: Buffer.alloc(5 * 1024 * 1024, 0x42),
+    });
+    await drawer.getByTestId("submit-upload-btn").tap();
+    await drawer.waitFor({ state: "hidden" });
+
+    const ubuntuChunks = localState.uploadChunks.filter((c) => c.imageId !== cancelledImgId);
+    expect(ubuntuChunks.length).toBe(2);
+    expect(ubuntuChunks[0].sequenceNumber).toBe(0);
+    expect(ubuntuChunks[1].sequenceNumber).toBe(1);
+    await expect(screen.getByText("ubuntu-5m")).toBeVisible();
+  });
+
+  test("Clone-locked image disables Delete while unreferenced image deletes via confirmation modal", async ({
+    app,
+    screen,
+    browser,
+  }) => {
+    const localState = createPhase5State();
+    localState.images = [
+      {
+        id: "img-locked",
+        name: "busy-qcow2",
+        osFamily: "Ubuntu",
+        arch: "amd64",
+        format: 1,
+        sourceType: 1,
+        sourceRef: "",
+        storagePool: "ceph-nvme-block",
+        sizeBytes: "1073741824",
+        virtualDiskGib: "10",
+        minDiskGib: "10",
+        status: 4,
+        progressPct: 100,
+        statusMessage: "Ready",
+        sha256Checksum: "",
+        activeClones: 1,
+      },
+      {
+        id: "img-free",
+        name: "idle-iso",
+        osFamily: "Debian",
+        arch: "amd64",
+        format: 4,
+        sourceType: 1,
+        sourceRef: "",
+        storagePool: "ceph-nvme-block",
+        sizeBytes: "536870912",
+        virtualDiskGib: "2",
+        minDiskGib: "2",
+        status: 4,
+        progressPct: 100,
+        statusMessage: "Ready",
+        sha256Checksum: "",
+        activeClones: 0,
+      },
+    ];
+    await mountPhase5Mocks(browser, localState);
+
+    await app.open("/");
+    await screen.getByRole("button", /^Images/).tap();
+
+    const lockedBtn = screen.getByTestId("delete-image-img-locked");
+    await expect(lockedBtn).toBeDisabled();
+
+    await screen.getByTestId("delete-image-img-free").tap();
+    await expect(screen.getByTestId("delete-image-modal")).toBeVisible();
+    await screen.getByTestId("confirm-delete-image-btn").tap();
+    await expect(screen.getByTestId("delete-image-modal")).not.toBeVisible();
+    await expect(screen.getByTestId("image-row-img-free")).not.toBeVisible();
+  });
+
+  test("Launch VM prefills Catalog Image in CreateWorkloadDrawer, enforces Boot Disk min, and blocks raw HTTP in Direct OCI", async ({
+    app,
+    screen,
+    browser,
+  }) => {
+    const localState = createPhase5State();
+    localState.images = [
+      {
+        id: "img-golden-01",
+        name: "ubuntu-2404-golden",
+        osFamily: "Ubuntu 24.04",
+        arch: "amd64",
+        format: 1,
+        sourceType: 1,
+        sourceRef: "",
+        storagePool: "ceph-nvme-block",
+        sizeBytes: "2147483648",
+        virtualDiskGib: "20",
+        minDiskGib: "20",
+        status: 4,
+        progressPct: 100,
+        statusMessage: "DataSource ready",
+        sha256Checksum: "",
+        activeClones: 0,
+      },
+    ];
+    await mountPhase5Mocks(browser, localState);
+
+    await app.open("/");
+    await screen.getByRole("button", /^Images/).tap();
+    await screen.getByTestId("launch-vm-img-golden-01").tap();
+
+    const drawer = screen.getByTestId("create-workload-drawer");
+    await expect(drawer).toBeVisible();
+    await expect(drawer.getByTestId("wl-catalog-image-select")).toHaveValue("img-golden-01");
+    await expect(drawer.getByTestId("wl-boot-disk-input")).toHaveValue("20");
+
+    await drawer.getByTestId("wl-boot-disk-input").fill("5");
+    await expect(drawer).toContainText("smaller than image minimum 20 GiB");
+
+    await drawer.getByTestId("wl-image-mode-oci").tap();
+    await drawer.getByLabel("Image Reference").fill("https://example.com/bad.qcow2");
+    await expect(drawer).toContainText("Raw HTTP(S) URLs must be imported");
+  });
+
+  test("Cloud-Init rejects private keys, blocks STAGED Draft Cart, and creates VM without leaking secrets in browser storage", async ({
+    app,
+    screen,
+    browser,
+  }) => {
+    const localState = createPhase5State();
+    localState.images = [
+      {
+        id: "img-ci-01",
+        name: "ubuntu-cloudinit",
+        osFamily: "Ubuntu 24.04",
+        arch: "amd64",
+        format: 1,
+        sourceType: 1,
+        sourceRef: "",
+        storagePool: "ceph-nvme-block",
+        sizeBytes: "1073741824",
+        virtualDiskGib: "10",
+        minDiskGib: "10",
+        status: 4,
+        progressPct: 100,
+        statusMessage: "DataSource ready",
+        sha256Checksum: "",
+        activeClones: 0,
+      },
+    ];
+    await mountPhase5Mocks(browser, localState);
+
+    await app.open("/");
+    await screen.getByRole("button", /^Images/).tap();
+    await screen.getByTestId("launch-vm-img-ci-01").tap();
+
+    const drawer = screen.getByTestId("create-workload-drawer");
+    await drawer.getByLabel("Workload Name").fill("vm-cloudinit-e2e");
+    await drawer.getByTestId("toggle-cloudinit-btn").tap();
+    await drawer.getByTestId("wl-ci-user-input").fill("arkops");
+    await drawer.getByTestId("wl-ci-password-input").fill("TopSecretPW!99");
+    await drawer
+      .getByTestId("wl-ci-ssh-input")
+      .fill("-----BEGIN OPENSSH PRIVATE KEY-----");
+    await expect(drawer.getByTestId("cloudinit-privatekey-error")).toBeVisible();
+
+    await drawer
+      .getByTestId("wl-ci-ssh-input")
+      .fill("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestPublicKey arkops@lab");
+    await expect(drawer.getByTestId("cloudinit-privatekey-error")).not.toBeVisible();
+
+    await screen.getByTestId("tx-mode-toggle").tap();
+    await expect(drawer.getByTestId("cloudinit-staged-warning")).toBeVisible();
+
+    await screen.getByTestId("tx-mode-toggle").tap();
+    await drawer.getByRole("button", "Commit & Deploy").tap();
+    await drawer.waitFor({ state: "hidden" });
+
+    expect(localState.createWorkloadCalls.length).toBe(1);
+    const call = localState.createWorkloadCalls[0];
+    expect(call.name).toBe("vm-cloudinit-e2e");
+    expect((call.cloudInitInput as Record<string, unknown>)?.password).toBe("TopSecretPW!99");
+
+    const storageDump = await browser.evaluate(() => JSON.stringify(window.localStorage));
+    expect(storageDump).not.toContain("TopSecretPW!99");
+
+    await screen.getByRole("button", "New Workload").tap();
+    await drawer.getByTestId("toggle-cloudinit-btn").tap();
+    await expect(drawer.getByTestId("wl-ci-user-input")).toHaveValue("");
+    await expect(drawer.getByTestId("wl-ci-ssh-input")).toHaveValue("");
+    await screen.getByTestId("tx-mode-toggle").tap();
+    await expect(drawer.getByTestId("cloudinit-staged-warning")).not.toBeVisible();
+    await screen.getByTestId("tx-mode-toggle").tap();
   });
 });
