@@ -31,12 +31,14 @@ interface Phase5MockState {
   vpcs: Array<Record<string, unknown>>;
   subnets: Array<Record<string, unknown>>;
   volumes: Array<Record<string, unknown>>;
+  storagePools: Array<Record<string, unknown>>;
   activities: Array<Record<string, unknown>>;
   lastCommitPayload: Record<string, unknown> | null;
   lastValidatePayload: Record<string, unknown> | null;
   lastRewirePayload: Record<string, unknown> | null;
   uploadChunks: Array<Record<string, unknown>>;
   abortedUploads: string[];
+  createWorkloadCalls: Array<Record<string, unknown>>;
   delayNextInitUploadMs: number;
   failNextInitUploadMessage: string;
   nextUploadImageSeq: number;
@@ -46,6 +48,8 @@ interface Phase5MockState {
   delayNextAbortUploadMs: number;
   failNextAbortUploadMessage: string;
   failNextUrlImportMessage: string;
+  delayNextCreateWorkloadMs: number;
+  failNextCreateWorkloadMessage: string;
   watchImagesScriptQueue: Array<{
     frames: Array<Record<string, unknown>>;
     clearImagesOnServe?: boolean;
@@ -95,6 +99,7 @@ function createPhase5State(): Phase5MockState {
     images: [],
     uploadChunks: [],
     abortedUploads: [],
+    createWorkloadCalls: [],
     delayNextInitUploadMs: 0,
     failNextInitUploadMessage: "",
     nextUploadImageSeq: 0,
@@ -104,6 +109,18 @@ function createPhase5State(): Phase5MockState {
     delayNextAbortUploadMs: 0,
     failNextAbortUploadMessage: "",
     failNextUrlImportMessage: "",
+    delayNextCreateWorkloadMs: 0,
+    failNextCreateWorkloadMessage: "",
+    storagePools: [
+      {
+        name: "local-path",
+        csiDriver: "rancher.io/local-path",
+        totalBytes: "107374182400",
+        usedBytes: "21474836480",
+        defaultPool: true,
+        supportsRwx: false,
+      },
+    ],
     watchImagesScriptQueue: [],
     validateCalls: 0,
     commitCalls: 0,
@@ -573,6 +590,78 @@ async function mountPhase5Mocks(browser: Browser, state: Phase5MockState) {
       });
       return;
     }
+    if (url.endsWith("WorkloadService/CreateWorkload")) {
+      state.createWorkloadCalls.push(body);
+      const delayMs = state.delayNextCreateWorkloadMs;
+      if (delayMs > 0) {
+        state.delayNextCreateWorkloadMs = 0;
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
+      if (state.failNextCreateWorkloadMessage) {
+        const failMsg = state.failNextCreateWorkloadMessage;
+        state.failNextCreateWorkloadMessage = "";
+        await route.fulfill({
+          status: 400,
+          headers: CORS_HEADERS,
+          contentType: "application/json",
+          body: JSON.stringify({ code: "aborted", message: failMsg }),
+        });
+        return;
+      }
+      const wlName = String(body.name ?? "vm-created");
+      const tenant = String(body.tenantId ?? reqTenant);
+      const rawSpec = (body.spec as Record<string, unknown>) ?? {};
+      const ciIn = (body.cloudInitInput as Record<string, unknown> | undefined) ?? undefined;
+      const newWl = {
+        id: `wl-${wlName}`,
+        tenantId: tenant,
+        name: wlName,
+        kind: 1,
+        status: 2,
+        statusDetail: "Running",
+        nodeName: String(body.targetNode ?? "ark-node-01"),
+        spec: {
+          ...rawSpec,
+          ...(ciIn
+            ? {
+                cloudInit: {
+                  username: String(ciIn.username ?? "ubuntu"),
+                  secretName: `${wlName}-cloudinit-v1-abcd`,
+                  passwordConfigured: Boolean(ciIn.password),
+                  sshAuthorizedKeys: ciIn.sshAuthorizedKeys ?? [],
+                },
+              }
+            : {}),
+        },
+        telemetry: {
+          cpuPercent: 4.0,
+          memoryUsedMib: "256",
+          diskIops: "20",
+          netRxBps: "1024",
+          netTxBps: "1024",
+        },
+        revision: { id: state.headRev, committedAt: new Date().toISOString() },
+        relations: {
+          vpcId: "ovn-cluster",
+          subnetId: String(
+            ((rawSpec.nics as Array<Record<string, unknown>>)?.[0]?.subnetId as string) ||
+              "sub-prod"
+          ),
+          nodeId: String(body.targetNode ?? "ark-node-01"),
+          volumeIds: [],
+        },
+      };
+      state.workloads.push(newWl);
+      await ok({
+        workload: newWl,
+        receipt: {
+          revision: { id: state.headRev, committedAt: new Date().toISOString() },
+          timing: { preflightUs: 45, dryRunMs: 3, reconcileMs: 5 },
+          activityId: `act-cw-${Date.now()}`,
+        },
+      });
+      return;
+    }
     if (url.endsWith("ImageService/ListImages")) {
       await ok({ images: state.images });
       return;
@@ -855,16 +944,7 @@ async function mountPhase5Mocks(browser: Browser, state: Phase5MockState) {
     }
     if (url.endsWith("StorageService/ListStoragePools")) {
       await ok({
-        pools: [
-          {
-            name: "local-path",
-            csiDriver: "rancher.io/local-path",
-            totalBytes: "107374182400",
-            usedBytes: "21474836480",
-            defaultPool: true,
-            supportsRwx: false,
-          },
-        ],
+        pools: state.storagePools,
       });
       return;
     }
@@ -3635,15 +3715,23 @@ describe("Phase 6 Glance Image Catalog UI E2E", () => {
     await expect(drawer.getByTestId("upload-error-banner")).not.toContainText("session cleaned up");
   });
 
-  test("Images catalog W1 does not expose Launch VM action or open workload drawer from READY row", async ({
+  test("Launch VM prefills Catalog Image in CreateWorkloadDrawer, enforces Boot Disk min, and blocks raw HTTP in Direct OCI", async ({
     app,
     screen,
     browser,
   }) => {
     const localState = createPhase5State();
+    localState.storagePools.push({
+      name: "ceph-nvme-block",
+      csiDriver: "rook-ceph.rbd.csi.ceph.com",
+      totalBytes: "214748364800",
+      usedBytes: "0",
+      defaultPool: false,
+      supportsRwx: false,
+    });
     localState.images = [
       {
-        id: "img-ubuntu-2404",
+        id: "img-golden-01",
         name: "ubuntu-2404-golden",
         osFamily: "Ubuntu 24.04",
         arch: "amd64",
@@ -3652,12 +3740,12 @@ describe("Phase 6 Glance Image Catalog UI E2E", () => {
         sourceRef: "",
         storagePool: "ceph-nvme-block",
         sizeBytes: "2147483648",
-        virtualDiskGib: "10",
-        minDiskGib: "10",
+        virtualDiskGib: "20",
+        minDiskGib: "20",
         status: 4,
         progressPct: 100,
-        statusMessage: "Ready",
-        sha256Checksum: "abc",
+        statusMessage: "DataSource ready",
+        sha256Checksum: "",
         activeClones: 0,
       },
     ];
@@ -3665,11 +3753,542 @@ describe("Phase 6 Glance Image Catalog UI E2E", () => {
 
     await app.open("/");
     await screen.getByRole("button", /^Images/).tap();
-    const readyRow = screen.getByTestId("image-row-img-ubuntu-2404");
-    await expect(readyRow).toBeVisible();
-    await expect(readyRow).toContainText("Ready");
-    await expect(screen.getByTestId("launch-vm-img-ubuntu-2404")).toHaveCount(0);
-    await expect(screen.getByRole("button", { name: /Launch VM/i })).toHaveCount(0);
-    await expect(screen.getByTestId("create-workload-drawer")).toHaveCount(0);
+    await screen.getByTestId("launch-vm-img-golden-01").tap();
+
+    const drawer = screen.getByTestId("create-workload-drawer");
+    await expect(drawer).toBeVisible();
+    await expect(drawer.getByTestId("wl-catalog-image-select")).toHaveValue("img-golden-01");
+    await expect(drawer.getByTestId("wl-boot-disk-input")).toHaveValue("20");
+
+    await drawer.getByTestId("wl-boot-disk-input").fill("5");
+    await expect(drawer).toContainText("smaller than image minimum 20 GiB");
+
+    await drawer.getByTestId("wl-image-mode-oci").tap();
+    await drawer.getByLabel("Image Reference").fill("https://example.com/bad.qcow2");
+    await expect(drawer).toContainText("Raw HTTP(S) URLs must be imported");
+  });
+
+  test("Cloud-Init rejects private keys, blocks STAGED Draft Cart, and creates VM without leaking secrets in browser storage", async ({
+    app,
+    screen,
+    browser,
+  }) => {
+    const localState = createPhase5State();
+    localState.storagePools.push({
+      name: "ceph-nvme-block",
+      csiDriver: "rook-ceph.rbd.csi.ceph.com",
+      totalBytes: "214748364800",
+      usedBytes: "0",
+      defaultPool: false,
+      supportsRwx: false,
+    });
+    localState.images = [
+      {
+        id: "img-ci-01",
+        name: "ubuntu-cloudinit",
+        osFamily: "Ubuntu 24.04",
+        arch: "amd64",
+        format: 1,
+        sourceType: 1,
+        sourceRef: "",
+        storagePool: "ceph-nvme-block",
+        sizeBytes: "1073741824",
+        virtualDiskGib: "10",
+        minDiskGib: "10",
+        status: 4,
+        progressPct: 100,
+        statusMessage: "DataSource ready",
+        sha256Checksum: "",
+        activeClones: 0,
+      },
+    ];
+    await mountPhase5Mocks(browser, localState);
+
+    await app.open("/");
+    await screen.getByRole("button", /^Images/).tap();
+    await screen.getByTestId("launch-vm-img-ci-01").tap();
+
+    const drawer = screen.getByTestId("create-workload-drawer");
+    await drawer.getByLabel("Workload Name").fill("vm-cloudinit-e2e");
+    await drawer.getByTestId("toggle-cloudinit-btn").tap();
+    await drawer.getByTestId("wl-ci-user-input").fill("arkops");
+    await drawer.getByTestId("wl-ci-password-input").fill("TopSecretPW!99");
+    await drawer
+      .getByTestId("wl-ci-ssh-input")
+      .fill("-----BEGIN OPENSSH PRIVATE KEY-----");
+    await expect(drawer.getByTestId("cloudinit-privatekey-error")).toBeVisible();
+
+    await drawer
+      .getByTestId("wl-ci-ssh-input")
+      .fill("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestPublicKey arkops@lab");
+    await expect(drawer.getByTestId("cloudinit-privatekey-error")).not.toBeVisible();
+
+    await screen.getByTestId("tx-mode-toggle").tap();
+    await expect(drawer.getByTestId("cloudinit-staged-warning")).toBeVisible();
+
+    await screen.getByTestId("tx-mode-toggle").tap();
+    await drawer.getByRole("button", "Commit & Deploy").tap();
+    await drawer.waitFor({ state: "hidden" });
+
+    expect(localState.createWorkloadCalls.length).toBe(1);
+    const call = localState.createWorkloadCalls[0];
+    expect(call.name).toBe("vm-cloudinit-e2e");
+    expect((call.cloudInitInput as Record<string, unknown>)?.password).toBe("TopSecretPW!99");
+
+    const storageDump = await browser.evaluate(() => JSON.stringify(window.localStorage));
+    expect(storageDump).not.toContain("TopSecretPW!99");
+
+    await screen.getByRole("button", "New Workload").tap();
+    await drawer.getByTestId("toggle-cloudinit-btn").tap();
+    await expect(drawer.getByTestId("wl-ci-user-input")).toHaveValue("");
+    await expect(drawer.getByTestId("wl-ci-ssh-input")).toHaveValue("");
+    await screen.getByTestId("tx-mode-toggle").tap();
+    await expect(drawer.getByTestId("cloudinit-staged-warning")).not.toBeVisible();
+    await screen.getByTestId("tx-mode-toggle").tap();
+  });
+
+  test("Cloud-Init password is cleared on panel collapse, Pod toggle, and RPC failure retry", async ({
+    app,
+    screen,
+    browser,
+  }) => {
+    const localState = createPhase5State();
+    localState.storagePools.push({
+      name: "ceph-nvme-block",
+      csiDriver: "rook-ceph.rbd.csi.ceph.com",
+      totalBytes: "214748364800",
+      usedBytes: "0",
+      defaultPool: false,
+      supportsRwx: false,
+    });
+    localState.images = [
+      {
+        id: "img-ci-clear",
+        name: "ubuntu-ci-clear",
+        osFamily: "Ubuntu 24.04",
+        arch: "amd64",
+        format: 1,
+        sourceType: 1,
+        sourceRef: "",
+        storagePool: "ceph-nvme-block",
+        sizeBytes: "1073741824",
+        virtualDiskGib: "10",
+        minDiskGib: "10",
+        status: 4,
+        progressPct: 100,
+        statusMessage: "Ready",
+        sha256Checksum: "",
+        activeClones: 0,
+      },
+    ];
+    await mountPhase5Mocks(browser, localState);
+
+    await app.open("/");
+    await screen.getByRole("button", /^Images/).tap();
+    await screen.getByTestId("launch-vm-img-ci-clear").tap();
+
+    const drawer = screen.getByTestId("create-workload-drawer");
+    await drawer.getByLabel("Workload Name").fill("vm-ci-collapse");
+    await drawer.getByTestId("toggle-cloudinit-btn").tap();
+    await drawer.getByTestId("wl-ci-user-input").fill("ubuntu");
+    await drawer.getByTestId("wl-ci-password-input").fill("HiddenCollapsePW!1");
+    await drawer.getByTestId("toggle-cloudinit-btn").tap();
+    await drawer.getByRole("button", "Commit & Deploy").tap();
+    await drawer.waitFor({ state: "hidden" });
+
+    expect(localState.createWorkloadCalls.length).toBe(1);
+    expect(
+      (localState.createWorkloadCalls[0].cloudInitInput as Record<string, unknown>)?.password ?? ""
+    ).toBe("");
+
+    await screen.getByRole("button", "New Workload").tap();
+    await drawer.getByLabel("Workload Name").fill("vm-ci-pod-toggle");
+    await drawer.getByTestId("toggle-cloudinit-btn").tap();
+    await drawer.getByTestId("wl-ci-user-input").fill("arktoggle");
+    await drawer.getByTestId("wl-ci-password-input").fill("ToggleClearPW!3");
+    await drawer.getByRole("button", "Container (Pod)").tap();
+    await drawer.getByRole("button", "Virtual Machine (KVM)").tap();
+    await expect(drawer.getByTestId("wl-ci-password-input")).not.toBeVisible();
+    await drawer.getByRole("button", "Commit & Deploy").tap();
+    await drawer.waitFor({ state: "hidden" });
+
+    expect(localState.createWorkloadCalls.length).toBe(2);
+    expect(
+      (localState.createWorkloadCalls[1].cloudInitInput as Record<string, unknown>)?.password ?? ""
+    ).toBe("");
+
+    await screen.getByRole("button", "New Workload").tap();
+    await drawer.getByLabel("Workload Name").fill("vm-ci-retry");
+    await drawer.getByTestId("toggle-cloudinit-btn").tap();
+    await drawer.getByTestId("wl-ci-user-input").fill("arkops");
+    await drawer.getByTestId("wl-ci-password-input").fill("RetrySecretPW!2");
+    localState.failNextCreateWorkloadMessage = "Simulated server RPC failure";
+    await drawer.getByRole("button", "Commit & Deploy").tap();
+
+    await expect(drawer.getByTestId("create-workload-submit-error")).toContainText(
+      "Simulated server RPC failure"
+    );
+    await drawer.getByRole("button", "Commit & Deploy").tap();
+    await drawer.waitFor({ state: "hidden" });
+
+    expect(localState.createWorkloadCalls.length).toBe(4);
+    expect(
+      (localState.createWorkloadCalls[2].cloudInitInput as Record<string, unknown>)?.password
+    ).toBe("RetrySecretPW!2");
+    expect(
+      (localState.createWorkloadCalls[3].cloudInitInput as Record<string, unknown>)?.password ?? ""
+    ).toBe("");
+  });
+
+  test("snapshots Cloud-Init password before validation delay, locks duplicate submit, and ignores stale RPC failures across reopen", async ({
+    app,
+    screen,
+    browser,
+  }) => {
+    const localState = createPhase5State();
+    await mountPhase5Mocks(browser, localState);
+
+    await app.open("/");
+    await screen.getByRole("button", "New Workload").tap();
+    const drawer = screen.getByTestId("create-workload-drawer");
+    await drawer.waitFor();
+
+    await drawer.getByLabel("Workload Name").fill("vm-req-a");
+    await drawer.getByTestId("toggle-cloudinit-btn").tap();
+    await drawer.getByTestId("wl-ci-user-input").fill("ops-a");
+    await drawer.getByTestId("wl-ci-password-input").fill("PW-A-111");
+
+    localState.delayNextValidateMs = 500;
+    const submitBtn = drawer.getByRole("button", "Commit & Deploy");
+    await submitBtn.tap();
+    await expect(drawer.getByRole("button", "Committing...")).toBeDisabled();
+
+    await drawer.getByLabel("Workload Name").fill("vm-req-b");
+    await drawer.getByTestId("wl-ci-password-input").fill("PW-B-222");
+    await drawer.waitFor({ state: "hidden" });
+
+    expect(localState.createWorkloadCalls).toHaveLength(1);
+    expect(localState.createWorkloadCalls[0].name).toBe("vm-req-a");
+    expect(
+      (localState.createWorkloadCalls[0].cloudInitInput as Record<string, unknown>)?.password
+    ).toBe("PW-A-111");
+
+    await screen.getByRole("button", "New Workload").tap();
+    await drawer.waitFor();
+    await drawer.getByLabel("Workload Name").fill("vm-collapse-val");
+    await drawer.getByTestId("toggle-cloudinit-btn").tap();
+    await drawer.getByTestId("wl-ci-user-input").fill("ops-c");
+    await drawer.getByTestId("wl-ci-password-input").fill("PW-Collapse-Keep");
+
+    localState.delayNextValidateMs = 500;
+    await drawer.getByRole("button", "Commit & Deploy").tap();
+    await expect(drawer.getByRole("button", "Committing...")).toBeDisabled();
+    await drawer.getByTestId("toggle-cloudinit-btn").tap();
+    await drawer.waitFor({ state: "hidden" });
+
+    expect(localState.createWorkloadCalls).toHaveLength(2);
+    expect(localState.createWorkloadCalls[1].name).toBe("vm-collapse-val");
+    expect(
+      (localState.createWorkloadCalls[1].cloudInitInput as Record<string, unknown>)?.password
+    ).toBe("PW-Collapse-Keep");
+
+    await screen.getByRole("button", "New Workload").tap();
+    await drawer.waitFor();
+    await drawer.getByLabel("Workload Name").fill("vm-stale-a");
+    await drawer.getByTestId("toggle-cloudinit-btn").tap();
+    await drawer.getByTestId("wl-ci-user-input").fill("ops-s");
+    await drawer.getByTestId("wl-ci-password-input").fill("PW-Stale-A");
+
+    localState.delayNextCreateWorkloadMs = 500;
+    localState.failNextCreateWorkloadMessage = "Stale RPC A failed";
+    await drawer.getByRole("button", "Commit & Deploy").tap();
+    for (let i = 0; i < 200 && localState.createWorkloadCalls.length < 3; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+    expect(localState.createWorkloadCalls).toHaveLength(3);
+
+    await drawer.getByRole("button", "Close drawer").tap();
+    await drawer.waitFor({ state: "hidden" });
+    await screen.getByRole("button", "New Workload").tap();
+    await drawer.waitFor();
+    await drawer.getByLabel("Workload Name").fill("vm-fresh-b");
+    await drawer.getByTestId("toggle-cloudinit-btn").tap();
+    await drawer.getByTestId("wl-ci-user-input").fill("ops-fresh");
+    await drawer.getByTestId("wl-ci-password-input").fill("PW-Fresh-B");
+
+    await new Promise((resolve) => setTimeout(resolve, 650));
+    await expect(drawer.getByTestId("create-workload-submit-error")).toHaveCount(0);
+
+    await drawer.getByRole("button", "Commit & Deploy").tap();
+    await drawer.waitFor({ state: "hidden" });
+    expect(localState.createWorkloadCalls).toHaveLength(4);
+    expect(localState.createWorkloadCalls[3].name).toBe("vm-fresh-b");
+    expect(
+      (localState.createWorkloadCalls[3].cloudInitInput as Record<string, unknown>)?.password
+    ).toBe("PW-Fresh-B");
+  });
+
+  test("blocks unavailable Boot Pool across Launch VM preset and mid-drawer pool deletion until reselected", async ({
+    app,
+    screen,
+    browser,
+  }) => {
+    const localState = createPhase5State();
+    localState.storagePools = [
+      {
+        name: "local-path",
+        csiDriver: "rancher.io/local-path",
+        totalBytes: "107374182400",
+        usedBytes: "21474836480",
+        defaultPool: true,
+        supportsRwx: false,
+      },
+    ];
+    localState.images = [
+      {
+        id: "img-missing-pool",
+        name: "ubuntu-missing-pool",
+        osFamily: "Ubuntu 24.04",
+        arch: "amd64",
+        format: 1,
+        sourceType: 1,
+        sourceRef: "",
+        storagePool: "pool-missing-a",
+        sizeBytes: "1073741824",
+        virtualDiskGib: "10",
+        minDiskGib: "10",
+        status: 4,
+        progressPct: 100,
+        statusMessage: "Ready",
+        sha256Checksum: "",
+        activeClones: 0,
+      },
+      {
+        id: "img-present-pool",
+        name: "ubuntu-present-pool",
+        osFamily: "Ubuntu 24.04",
+        arch: "amd64",
+        format: 1,
+        sourceType: 1,
+        sourceRef: "",
+        storagePool: "ceph-nvme-block",
+        sizeBytes: "1073741824",
+        virtualDiskGib: "10",
+        minDiskGib: "10",
+        status: 4,
+        progressPct: 100,
+        statusMessage: "Ready",
+        sha256Checksum: "",
+        activeClones: 0,
+      },
+    ];
+    await mountPhase5Mocks(browser, localState);
+
+    await app.open("/");
+    await screen.getByRole("button", /^Images/).tap();
+    await screen.getByTestId("launch-vm-img-missing-pool").tap();
+
+    const drawer = screen.getByTestId("create-workload-drawer");
+    await drawer.waitFor();
+    await expect(drawer.getByTestId("wl-boot-pool-select")).toHaveValue("pool-missing-a");
+    await expect(drawer.getByTestId("wl-boot-pool-error")).toContainText(
+      "Selected boot pool pool-missing-a is unavailable"
+    );
+    const missingOpts = await browser.evaluate(() =>
+      Array.from(document.querySelectorAll("#wl-boot-pool option")).map((o) => ({
+        value: (o as HTMLOptionElement).value,
+        disabled: (o as HTMLOptionElement).disabled,
+        text: o.textContent ?? "",
+      }))
+    );
+    const missingOpt = missingOpts.find((o) => o.value === "pool-missing-a");
+    expect(missingOpt?.disabled).toBe(true);
+    expect(missingOpt?.text).toContain("Unavailable");
+
+    await drawer.getByLabel("Workload Name").fill("vm-missing-pool");
+    await drawer.getByLabel("Workload Name").blur();
+    expect(localState.validateCalls).toBe(0);
+    await expect(drawer.getByRole("button", "Commit & Deploy")).toBeDisabled();
+
+    await screen.getByTestId("tx-mode-toggle").tap();
+    await expect(drawer.getByRole("button", "Stage to Draft Cart")).toBeDisabled();
+    expect(localState.commitCalls).toBe(0);
+    expect(localState.createWorkloadCalls).toHaveLength(0);
+
+    await drawer.getByTestId("wl-boot-pool-select").selectOption({ value: "local-path" });
+    await expect(drawer.getByTestId("wl-boot-pool-error")).toHaveCount(0);
+    await expect(drawer.getByRole("button", "Stage to Draft Cart")).toBeEnabled();
+    await drawer.getByRole("button", "Stage to Draft Cart").tap();
+    await screen.getByTestId("draft-cart-drawer").waitFor();
+    await screen.getByTestId("draft-validate-btn").tap();
+    await screen.getByTestId("draft-validation-status").waitFor();
+    await screen.getByTestId("draft-commit-btn").tap();
+    await screen.getByTestId("draft-cart-drawer").waitFor({ state: "hidden" });
+
+    const stagedSpec = (
+      (localState.lastCommitPayload?.operations as Array<Record<string, unknown>>)?.[0]
+        ?.spec as Record<string, unknown>
+    ) ?? {};
+    expect(stagedSpec.boot_storage_pool).toBe("local-path");
+
+    const midState = createPhase5State();
+    midState.storagePools.push({
+      name: "ceph-nvme-block",
+      csiDriver: "rook-ceph.rbd.csi.ceph.com",
+      totalBytes: "214748364800",
+      usedBytes: "0",
+      defaultPool: false,
+      supportsRwx: false,
+    });
+    midState.images = [
+      {
+        id: "img-present-pool",
+        name: "ubuntu-present-pool",
+        osFamily: "Ubuntu 24.04",
+        arch: "amd64",
+        format: 1,
+        sourceType: 1,
+        sourceRef: "",
+        storagePool: "ceph-nvme-block",
+        sizeBytes: "1073741824",
+        virtualDiskGib: "10",
+        minDiskGib: "10",
+        status: 4,
+        progressPct: 100,
+        statusMessage: "Ready",
+        sha256Checksum: "",
+        activeClones: 0,
+      },
+    ];
+    await mountPhase5Mocks(browser, midState);
+    await app.open("/");
+    await screen.getByRole("button", /^Images/).tap();
+    await screen.getByTestId("launch-vm-img-present-pool").tap();
+    await drawer.waitFor();
+    await expect(drawer.getByTestId("wl-boot-pool-select")).toHaveValue("ceph-nvme-block");
+    await expect(drawer.getByTestId("wl-boot-pool-error")).toHaveCount(0);
+    await drawer.getByLabel("Workload Name").fill("vm-pool-deleted-mid-drawer");
+    await drawer.getByLabel("Workload Name").blur();
+
+    midState.storagePools = midState.storagePools.filter(
+      (p) => p.name !== "ceph-nvme-block"
+    );
+    await screen.getByRole("button", "Audit History").tap();
+    await screen.getByRole("button", "Simulate Rollback").tap();
+    await screen.getByRole("button", /^Rollback Before #/).tap();
+    await screen.getByRole("button", "Close Audit History").tap();
+
+    await expect(drawer).toBeVisible();
+    await expect(drawer.getByTestId("wl-boot-pool-select")).toHaveValue("ceph-nvme-block");
+    await expect(drawer.getByTestId("wl-boot-pool-error")).toContainText(
+      "Selected boot pool ceph-nvme-block is unavailable"
+    );
+    const valAfterRemoval = midState.validateCalls;
+    const commitAfterRemoval = midState.commitCalls;
+    await drawer.getByLabel("Static IP").fill("10.20.1.88");
+    await drawer.getByLabel("Static IP").blur();
+    await expect(drawer.getByRole("button", "Commit & Deploy")).toBeDisabled();
+    expect(midState.validateCalls).toBe(valAfterRemoval);
+    expect(midState.commitCalls).toBe(commitAfterRemoval);
+
+    await drawer.getByTestId("wl-boot-pool-select").selectOption({ value: "local-path" });
+    await expect(drawer.getByTestId("wl-boot-pool-error")).toHaveCount(0);
+    await drawer.getByRole("button", "Commit & Deploy").tap();
+    await drawer.waitFor({ state: "hidden" });
+
+    const directSpec = (
+      (midState.lastCommitPayload?.operations as Array<Record<string, unknown>>)?.[0]
+        ?.spec as Record<string, unknown>
+    ) ?? {};
+    expect(directSpec.boot_storage_pool).toBe("local-path");
+  });
+
+  test("enforces max(10, minDiskGib, virtualDiskGib) for Boot Disk and clears hidden SSH private key on Pod switch", async ({
+    app,
+    screen,
+    browser,
+  }) => {
+    const localState = createPhase5State();
+    localState.images = [
+      {
+        id: "img-virt-20",
+        name: "ubuntu-virt-20",
+        osFamily: "Ubuntu 24.04",
+        arch: "amd64",
+        format: 1,
+        sourceType: 1,
+        sourceRef: "",
+        storagePool: "local-path",
+        sizeBytes: "1073741824",
+        virtualDiskGib: "20",
+        minDiskGib: "10",
+        status: 4,
+        progressPct: 100,
+        statusMessage: "Ready",
+        sha256Checksum: "",
+        activeClones: 0,
+      },
+      {
+        id: "img-small-0",
+        name: "cirros-small-0",
+        osFamily: "CirrOS",
+        arch: "amd64",
+        format: 1,
+        sourceType: 1,
+        sourceRef: "",
+        storagePool: "local-path",
+        sizeBytes: "52428800",
+        virtualDiskGib: "0",
+        minDiskGib: "0",
+        status: 4,
+        progressPct: 100,
+        statusMessage: "Ready",
+        sha256Checksum: "",
+        activeClones: 0,
+      },
+    ];
+    await mountPhase5Mocks(browser, localState);
+
+    await app.open("/");
+    await screen.getByRole("button", /^Images/).tap();
+    await screen.getByTestId("launch-vm-img-virt-20").tap();
+
+    const drawer = screen.getByTestId("create-workload-drawer");
+    await drawer.waitFor();
+    await expect(drawer.getByTestId("wl-boot-disk-input")).toHaveValue("20");
+    await expect(drawer.getByTestId("wl-boot-disk-input")).toHaveAttribute("min", "20");
+    await expect(drawer.getByTestId("wl-catalog-image-select")).toContainText("min 20 GiB");
+
+    await drawer.getByTestId("wl-boot-disk-input").fill("15");
+    await expect(drawer).toContainText("smaller than image minimum 20 GiB");
+    await expect(drawer.getByRole("button", "Commit & Deploy")).toBeDisabled();
+
+    await drawer.getByTestId("wl-catalog-image-select").selectOption({ value: "img-small-0" });
+    await expect(drawer.getByTestId("wl-boot-disk-input")).toHaveValue("10");
+    await expect(drawer.getByTestId("wl-boot-disk-input")).toHaveAttribute("min", "10");
+
+    await drawer.getByTestId("wl-boot-disk-input").fill("9");
+    await expect(drawer).toContainText("smaller than image minimum 10 GiB");
+    await expect(drawer.getByRole("button", "Commit & Deploy")).toBeDisabled();
+
+    await drawer.getByTestId("toggle-cloudinit-btn").tap();
+    await drawer
+      .getByTestId("wl-ci-ssh-input")
+      .fill("-----BEGIN OPENSSH PRIVATE KEY-----");
+    await expect(drawer.getByTestId("cloudinit-privatekey-error")).toBeVisible();
+
+    await drawer.getByRole("button", "Container (Pod)").tap();
+    await drawer.getByLabel("Workload Name").fill("pod-after-privkey");
+    const commitBeforePod = localState.commitCalls;
+    await expect(drawer.getByRole("button", "Commit & Deploy")).toBeEnabled();
+    await drawer.getByRole("button", "Commit & Deploy").tap();
+    await drawer.waitFor({ state: "hidden" });
+    expect(localState.commitCalls).toBe(commitBeforePod + 1);
+
+    await screen.getByRole("button", "New Workload").tap();
+    await drawer.waitFor();
+    await drawer.getByRole("button", "Virtual Machine (KVM)").tap();
+    await drawer.getByTestId("toggle-cloudinit-btn").tap();
+    await expect(drawer.getByTestId("wl-ci-ssh-input")).toHaveValue("");
   });
 });
