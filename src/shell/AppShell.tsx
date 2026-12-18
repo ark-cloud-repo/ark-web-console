@@ -1,6 +1,7 @@
 import { useEffect, type ReactNode } from "react";
 import {
   Cpu,
+  Disc,
   HardDrive,
   History,
   Layers,
@@ -31,6 +32,7 @@ export function AppShell({ children, inspector }: AppShellProps) {
   const setAuditModalOpen = useClusterStore((s) => s.setAuditModalOpen);
   const setQuickJumperOpen = useClusterStore((s) => s.setQuickJumperOpen);
   const workloads = useClusterStore((s) => s.workloads);
+  const images = useClusterStore((s) => s.images);
   const subnets = useClusterStore((s) => s.subnets);
   const volumes = useClusterStore((s) => s.volumes);
   const nodes = useClusterStore((s) => s.nodes);
@@ -70,6 +72,12 @@ export function AppShell({ children, inspector }: AppShellProps) {
       label: "Workloads",
       metric: String(workloads.length),
       icon: <Cpu className="h-3.5 w-3.5 shrink-0" />,
+    },
+    {
+      id: "images",
+      label: "Images",
+      metric: String(images.length),
+      icon: <Disc className="h-3.5 w-3.5 shrink-0" />,
     },
     {
       id: "networks",

@@ -7,6 +7,7 @@ import {
   WatchEventType,
   WorkloadStatus,
 } from "@ark/proto/ark/v1/common_pb";
+import type { CatalogImage } from "@ark/proto/ark/v1/image_pb";
 import type { Subnet, Vpc } from "@ark/proto/ark/v1/network_pb";
 import type { Node } from "@ark/proto/ark/v1/node_pb";
 import type { PluginManifest } from "@ark/proto/ark/v1/plugin_pb";
@@ -18,6 +19,7 @@ import {
   clearAuthToken,
   getAuthSessionGeneration,
   getAuthToken,
+  imageClient,
   networkClient,
   nodeClient,
   pluginClient,
@@ -26,7 +28,7 @@ import {
   workloadClient,
 } from "../api/client";
 
-export type CoreNav = "workloads" | "networks" | "storage" | "nodes";
+export type CoreNav = "workloads" | "images" | "networks" | "storage" | "nodes";
 export type ActiveNav = CoreNav | `extension:${string}`;
 
 export type SelectedResource =
@@ -51,6 +53,7 @@ export interface ClusterState {
   activeTenant: string;
   activeNav: ActiveNav;
   workloads: Workload[];
+  images: CatalogImage[];
   vpcs: Vpc[];
   subnets: Subnet[];
   storagePools: StoragePool[];
@@ -87,6 +90,8 @@ export interface ClusterState {
   setAuditModalOpen: (open: boolean) => void;
   setQuickJumperOpen: (open: boolean) => void;
   setUpgradeTargetNode: (nodeName: string | null) => void;
+  upsertCatalogImage: (img: CatalogImage) => void;
+  removeCatalogImage: (imageId: string) => void;
   setCreateWorkloadOpen: (open: boolean) => void;
   setCreateSubnetOpen: (open: boolean) => void;
   setCreateVolumeOpen: (open: boolean) => void;
@@ -122,6 +127,7 @@ function sessionResetState(
     createSubnetOpen: false,
     createVolumeOpen: false,
     workloads: [],
+    images: [],
     vpcs: [],
     subnets: [],
     storagePools: [],
@@ -185,6 +191,7 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
   activeTenant: "prod-core",
   activeNav: "workloads",
   workloads: [],
+  images: [],
   vpcs: [],
   subnets: [],
   storagePools: [],
@@ -258,6 +265,19 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
   setAuditModalOpen: (open) => set({ auditModalOpen: open }),
   setQuickJumperOpen: (open) => set({ quickJumperOpen: open }),
   setUpgradeTargetNode: (nodeName) => set({ upgradeTargetNode: nodeName }),
+  upsertCatalogImage: (img) =>
+    set((state) => {
+      const exists = state.images.some((cur) => cur.id === img.id);
+      return {
+        images: exists
+          ? state.images.map((cur) => (cur.id === img.id ? img : cur))
+          : [img, ...state.images],
+      };
+    }),
+  removeCatalogImage: (imageId) =>
+    set((state) => ({
+      images: state.images.filter((cur) => cur.id !== imageId),
+    })),
   setCreateWorkloadOpen: (open) => set({ createWorkloadOpen: open }),
   setCreateSubnetOpen: (open) => set({ createSubnetOpen: open }),
   setCreateVolumeOpen: (open) => set({ createVolumeOpen: open }),
@@ -323,6 +343,7 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
 
     const [
       workloadsRes,
+      imagesRes,
       vpcsRes,
       subnetsRes,
       poolsRes,
@@ -332,6 +353,7 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
       pluginsRes,
     ] = await Promise.allSettled([
       workloadClient.listWorkloads({ tenantId, kindFilter: 0, query: "" }),
+      imageClient.listImages({ statusFilter: 0, formatFilter: 0, query: "" }),
       networkClient.listVpcs({ tenantId }),
       networkClient.listSubnets({ tenantId, vpcId: "" }),
       storageClient.listStoragePools({}),
@@ -348,6 +370,8 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
 
     const workloads =
       workloadsRes.status === "fulfilled" ? workloadsRes.value.workloads : get().workloads;
+    const images =
+      imagesRes.status === "fulfilled" ? imagesRes.value.images : get().images;
     const vpcs = vpcsRes.status === "fulfilled" ? vpcsRes.value.vpcs : get().vpcs;
     const subnets =
       subnetsRes.status === "fulfilled" ? subnetsRes.value.subnets : get().subnets;
@@ -397,6 +421,7 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
 
     set({
       workloads,
+      images,
       vpcs,
       subnets,
       storagePools,
@@ -524,7 +549,93 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
       }
     };
 
+    const runImageStream = async () => {
+      while (!controller.signal.aborted) {
+        if (get().authRequired) {
+          await new Promise((resolve) => setTimeout(resolve, 3000));
+          continue;
+        }
+        const startEpoch = get().sessionEpoch;
+        try {
+          let pendingSnapshot: CatalogImage[] | null = [];
+          const flushPendingSnapshot = () => {
+            if (pendingSnapshot === null) {
+              return;
+            }
+            const nextSnapshot = pendingSnapshot;
+            pendingSnapshot = null;
+            set((state) => {
+              if (state.sessionEpoch !== startEpoch || state.authRequired) {
+                return state;
+              }
+              return { images: nextSnapshot };
+            });
+          };
+          for await (const msg of imageClient.watchImages(
+            {},
+            { signal: controller.signal }
+          )) {
+            if (
+              controller.signal.aborted ||
+              get().sessionEpoch !== startEpoch ||
+              get().authRequired
+            ) {
+              break;
+            }
+            if (msg.eventType === WatchEventType.SNAPSHOT) {
+              if (msg.image) {
+                const incoming = msg.image;
+                if (pendingSnapshot === null) {
+                  pendingSnapshot = [];
+                }
+                const idx = pendingSnapshot.findIndex((i) => i.id === incoming.id);
+                if (idx >= 0) {
+                  pendingSnapshot[idx] = incoming;
+                } else {
+                  pendingSnapshot.push(incoming);
+                }
+              } else if (!msg.deletedId) {
+                flushPendingSnapshot();
+              }
+              continue;
+            }
+            if (pendingSnapshot !== null) {
+              flushPendingSnapshot();
+            }
+            set((state) => {
+              if (state.sessionEpoch !== startEpoch || state.authRequired) {
+                return state;
+              }
+              let next = state.images;
+              if (msg.eventType === WatchEventType.UPSERT && msg.image) {
+                const exists = state.images.some((i) => i.id === msg.image?.id);
+                next = exists
+                  ? state.images.map((i) => (i.id === msg.image?.id ? msg.image : i))
+                  : [msg.image, ...state.images];
+              } else if (msg.eventType === WatchEventType.DELETE && msg.deletedId) {
+                next = state.images.filter((i) => i.id !== msg.deletedId);
+              }
+              return { images: next };
+            });
+          }
+          if (
+            !controller.signal.aborted &&
+            get().sessionEpoch === startEpoch &&
+            !get().authRequired &&
+            pendingSnapshot !== null &&
+            pendingSnapshot.length > 0
+          ) {
+            flushPendingSnapshot();
+          }
+        } catch {
+          if (controller.signal.aborted) break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 3000));
+      }
+    };
+
     void runWorkloadStream();
+    void runImageStream();
     void runActivityStream();
 
     return () => {
