@@ -38,6 +38,7 @@ export function NetworksView() {
   const [networkTab, setNetworkTab] = useState<"tables" | "patchbay">("tables");
 
   const [selectedVpcId, setSelectedVpcId] = useState<string>("");
+  const [createVpcId, setCreateVpcId] = useState<string>("ovn-cluster");
   const [subnetName, setSubnetName] = useState("");
   const [cidrBlock, setCidrBlock] = useState("10.20.4.0/24");
   const [gatewayIp, setGatewayIp] = useState("10.20.4.1");
@@ -71,6 +72,9 @@ export function NetworksView() {
     validationSeqRef.current += 1;
     submitSeqRef.current += 1;
     setValidationNote(null);
+    if (createSubnetOpen) {
+      setCreateVpcId(selectedVpcId || vpcs[0]?.id || "ovn-cluster");
+    }
   }, [createSubnetOpen, activeTenant]);
 
   useEffect(() => {
@@ -98,7 +102,7 @@ export function NetworksView() {
       tenantId: tenantOverride ?? activeTenant,
       targetName: subnetName.trim() || "draft-subnet",
       spec: {
-        vpc_id: selectedVpcId || vpcs[0]?.id || "vpc-prod",
+        vpc_id: createVpcId || selectedVpcId || vpcs[0]?.id || "ovn-cluster",
         name: subnetName.trim(),
         cidr_block: cidrBlock.trim(),
         gateway_ip: gatewayIp.trim(),
@@ -483,6 +487,34 @@ export function NetworksView() {
             className="flex flex-1 flex-col justify-between p-4"
           >
             <div className="space-y-3">
+              <div>
+                <label
+                  htmlFor="sub-vpc"
+                  className="mb-1 block text-[11px] uppercase tracking-wider text-[#a1a1aa]"
+                >
+                  Target VPC
+                </label>
+                <select
+                  id="sub-vpc"
+                  aria-label="Target VPC"
+                  value={createVpcId}
+                  onChange={(e) => setCreateVpcId(e.target.value)}
+                  onBlur={() => void handleBlurValidate()}
+                  className="mono-telemetry h-8 w-full rounded-[4px] border border-[#27272a] bg-[#09090b] px-2 text-[12px] text-[#fafafa]"
+                >
+                  <option value="ovn-cluster">
+                    ovn-cluster (Shared Default Cluster VPC)
+                  </option>
+                  {vpcs
+                    .filter((v) => v.id !== "ovn-cluster" && v.name !== "ovn-cluster")
+                    .map((vpc) => (
+                      <option key={vpc.id} value={vpc.id}>
+                        {vpc.name} ({vpc.cidrBlock})
+                      </option>
+                    ))}
+                </select>
+              </div>
+
               <div>
                 <label
                   htmlFor="sub-name"
