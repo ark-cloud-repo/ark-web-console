@@ -34,6 +34,8 @@ interface Phase5MockState {
   lastCommitPayload: Record<string, unknown> | null;
   lastValidatePayload: Record<string, unknown> | null;
   lastRewirePayload: Record<string, unknown> | null;
+  validateCalls: number;
+  commitCalls: number;
   delayRev002Ms: number;
   delayNextCommitMs: number;
   delayNextValidateMs: number;
@@ -74,6 +76,8 @@ function createPhase5State(): Phase5MockState {
     lastCommitPayload: null,
     lastValidatePayload: null,
     lastRewirePayload: null,
+    validateCalls: 0,
+    commitCalls: 0,
     delayRev002Ms: 0,
     delayNextCommitMs: 0,
     delayNextValidateMs: 0,
@@ -1025,6 +1029,7 @@ async function mountPhase5Mocks(browser: Browser, state: Phase5MockState) {
     }
 
     if (url.endsWith("TransactionService/ValidateTransaction")) {
+      state.validateCalls += 1;
       const delayMs = state.delayNextValidateMs;
       if (delayMs > 0) {
         state.delayNextValidateMs = 0;
@@ -1071,6 +1076,7 @@ async function mountPhase5Mocks(browser: Browser, state: Phase5MockState) {
     }
 
     if (url.endsWith("TransactionService/CommitTransaction")) {
+      state.commitCalls += 1;
       const delayMs = state.delayNextCommitMs;
       if (delayMs > 0) {
         state.delayNextCommitMs = 0;
@@ -2456,5 +2462,272 @@ describe("Ark Phase 5 UX Console", () => {
     expect(parsed.searchParams.getAll("ticket")).toEqual(["tkt-e2e-auth"]);
     expect(parsed.searchParams.get("token")).toBeNull();
     expect(wsUrls[0].includes("jwt-e2e-admin")).toBe(false);
+  });
+
+  test("NetworksView defaults Target VPC to ovn-cluster when VPC list is empty, tracks explicit vpc_id, blocks missing VPC with zero RPCs across deletion/tenant switch, and requires reselection", async ({
+    app,
+    browser,
+    screen,
+  }) => {
+    const emptyVpcState = createPhase5State();
+    emptyVpcState.vpcs = [];
+    await mountPhase5Mocks(browser, emptyVpcState);
+    await app.open("/");
+
+    await screen.getByRole("button", /^Networks/).tap();
+    await screen.getByRole("button", "New Subnet").tap();
+    const subnetDrawer = screen.getByTestId("create-subnet-drawer");
+    await subnetDrawer.waitFor();
+
+    await expect(subnetDrawer.getByLabel("Target VPC")).toHaveValue("ovn-cluster");
+    await subnetDrawer.getByLabel("Subnet Name").fill("sub-empty-vpc");
+    await subnetDrawer.getByRole("button", "Create Subnet").tap();
+    await subnetDrawer.waitFor({ state: "hidden" });
+
+    const emptyCommitSpec = (
+      (emptyVpcState.lastCommitPayload?.operations as Array<Record<string, unknown>>)?.[0]
+        ?.spec as Record<string, unknown>
+    ) ?? {};
+    expect(emptyCommitSpec.vpc_id).toBe("ovn-cluster");
+
+    const explicitState = createPhase5State();
+    explicitState.vpcs = [
+      {
+        id: "vpc-custom",
+        tenantId: "prod-core",
+        name: "vpc-custom",
+        cidrBlock: "10.40.0.0/16",
+        routerName: "lr-vpc-custom",
+        vni: 1040,
+        mtu: 9000,
+        synced: true,
+      },
+      {
+        id: "vpc-staging",
+        tenantId: "staging-edge",
+        name: "vpc-staging",
+        cidrBlock: "10.30.0.0/16",
+        routerName: "lr-vpc-staging",
+        vni: 1002,
+        mtu: 9000,
+        synced: true,
+      },
+    ];
+    await mountPhase5Mocks(browser, explicitState);
+    await app.open("/");
+
+    await screen.getByRole("button", /^Networks/).tap();
+    await screen.getByRole("button", "New Subnet").tap();
+    await subnetDrawer.waitFor();
+
+    await subnetDrawer.getByLabel("Target VPC").selectOption({ value: "vpc-custom" });
+    await subnetDrawer.getByLabel("Subnet Name").fill("sub-explicit-vpc");
+    await subnetDrawer.getByLabel("CIDR Block").fill("10.40.1.0/24");
+    await subnetDrawer.getByLabel("Gateway IP").fill("10.40.1.1");
+    await subnetDrawer.getByRole("button", "Create Subnet").tap();
+    await subnetDrawer.waitFor({ state: "hidden" });
+
+    const explicitCommitSpec = (
+      (explicitState.lastCommitPayload?.operations as Array<Record<string, unknown>>)?.[0]
+        ?.spec as Record<string, unknown>
+    ) ?? {};
+    expect(explicitCommitSpec.vpc_id).toBe("vpc-custom");
+
+    await screen.getByRole("button", "New Subnet").tap();
+    await subnetDrawer.waitFor();
+    await subnetDrawer.getByLabel("Target VPC").selectOption({ value: "vpc-custom" });
+    await subnetDrawer.getByLabel("Subnet Name").fill("sub-after-vpc-del");
+
+    explicitState.vpcs = explicitState.vpcs.filter((v) => v.id !== "vpc-custom");
+    await screen.getByRole("button", "Audit History").tap();
+    await screen.getByRole("button", "Simulate Rollback").tap();
+    await screen.getByRole("button", /^Rollback Before #/).tap();
+    await screen.getByRole("button", "Close Audit History").tap();
+
+    await expect(subnetDrawer).toBeVisible();
+    await expect(subnetDrawer.getByLabel("Target VPC")).toHaveValue("vpc-custom");
+    const delValidateBefore = explicitState.validateCalls;
+    const delCommitBefore = explicitState.commitCalls;
+    await subnetDrawer.getByRole("button", "Create Subnet").tap();
+    expect(explicitState.validateCalls).toBe(delValidateBefore);
+    expect(explicitState.commitCalls).toBe(delCommitBefore);
+    await expect(subnetDrawer.getByTestId("subnet-validation-banner")).toContainText(
+      "Selected VPC is no longer available"
+    );
+
+    await subnetDrawer.getByLabel("Target VPC").selectOption({ value: "ovn-cluster" });
+    await subnetDrawer.getByRole("button", "Create Subnet").tap();
+    await subnetDrawer.waitFor({ state: "hidden" });
+    const reselectedDelSpec = (
+      (explicitState.lastCommitPayload?.operations as Array<Record<string, unknown>>)?.[0]
+        ?.spec as Record<string, unknown>
+    ) ?? {};
+    expect(reselectedDelSpec.vpc_id).toBe("ovn-cluster");
+
+    explicitState.vpcs = [
+      {
+        id: "vpc-custom",
+        tenantId: "prod-core",
+        name: "vpc-custom",
+        cidrBlock: "10.40.0.0/16",
+        routerName: "lr-vpc-custom",
+        vni: 1040,
+        mtu: 9000,
+        synced: true,
+      },
+      {
+        id: "vpc-staging",
+        tenantId: "staging-edge",
+        name: "vpc-staging",
+        cidrBlock: "10.30.0.0/16",
+        routerName: "lr-vpc-staging",
+        vni: 1002,
+        mtu: 9000,
+        synced: true,
+      },
+    ];
+    await mountPhase5Mocks(browser, explicitState);
+    await app.open("/");
+    await screen.getByRole("button", /^Networks/).tap();
+    await screen.getByRole("button", "New Subnet").tap();
+    await subnetDrawer.waitFor();
+    await subnetDrawer.getByLabel("Target VPC").selectOption({ value: "vpc-custom" });
+    await subnetDrawer.getByLabel("Subnet Name").fill("sub-tenant-switch");
+
+    await screen.getByLabel("Active Tenant").selectOption({ value: "staging-edge" });
+    await expect(subnetDrawer.getByLabel("Target VPC")).toHaveValue("vpc-custom");
+    const switchValidateBefore = explicitState.validateCalls;
+    const switchCommitBefore = explicitState.commitCalls;
+    await subnetDrawer.getByRole("button", "Create Subnet").tap();
+    expect(explicitState.validateCalls).toBe(switchValidateBefore);
+    expect(explicitState.commitCalls).toBe(switchCommitBefore);
+    await expect(subnetDrawer.getByTestId("subnet-validation-banner")).toContainText(
+      "Selected VPC is no longer available"
+    );
+
+    await subnetDrawer.getByLabel("Target VPC").selectOption({ value: "vpc-staging" });
+    await subnetDrawer.getByLabel("CIDR Block").fill("10.30.2.0/24");
+    await subnetDrawer.getByLabel("Gateway IP").fill("10.30.2.1");
+    await subnetDrawer.getByRole("button", "Create Subnet").tap();
+    await subnetDrawer.waitFor({ state: "hidden" });
+    const reselectedTenantSpec = (
+      (explicitState.lastCommitPayload?.operations as Array<Record<string, unknown>>)?.[0]
+        ?.spec as Record<string, unknown>
+    ) ?? {};
+    expect(reselectedTenantSpec.vpc_id).toBe("vpc-staging");
+  });
+
+  test("CreateWorkloadDrawer disables unready subnets, keeps manual selection without auto-swap on readiness loss with zero RPCs, and submits reselected nics[0].subnet_id", async ({
+    app,
+    browser,
+    screen,
+  }) => {
+    const localState = createPhase5State();
+    localState.subnets = [
+      {
+        id: "sub-broken",
+        tenantId: "prod-core",
+        vpcId: "vpc-prod",
+        name: "sub-broken",
+        cidrBlock: "10.20.9.0/24",
+        gatewayIp: "10.20.9.1",
+        vlanId: 90,
+        mtu: 9000,
+        natOutgoing: true,
+        allocatedIps: 0,
+        totalIps: 253,
+        synced: false,
+      },
+      {
+        id: "sub-a",
+        tenantId: "prod-core",
+        vpcId: "vpc-prod",
+        name: "sub-a",
+        cidrBlock: "10.20.1.0/24",
+        gatewayIp: "10.20.1.1",
+        vlanId: 20,
+        mtu: 9000,
+        natOutgoing: true,
+        allocatedIps: 1,
+        totalIps: 253,
+        synced: true,
+      },
+      {
+        id: "sub-b",
+        tenantId: "prod-core",
+        vpcId: "vpc-prod",
+        name: "sub-b",
+        cidrBlock: "10.20.2.0/24",
+        gatewayIp: "10.20.2.1",
+        vlanId: 30,
+        mtu: 9000,
+        natOutgoing: true,
+        allocatedIps: 1,
+        totalIps: 253,
+        synced: true,
+      },
+    ];
+    await mountPhase5Mocks(browser, localState);
+    await app.open("/");
+
+    await screen.getByRole("button", "New Workload").tap();
+    const drawer = screen.getByTestId("create-workload-drawer");
+    await drawer.waitFor();
+
+    const initialOptions = await browser.evaluate(() =>
+      Array.from(document.querySelectorAll("#wl-subnet option")).map((o) => ({
+        value: (o as HTMLOptionElement).value,
+        disabled: (o as HTMLOptionElement).disabled,
+        text: o.textContent ?? "",
+      }))
+    );
+    const brokenOpt = initialOptions.find((o) => o.value === "sub-broken");
+    expect(brokenOpt?.disabled).toBe(true);
+    expect(brokenOpt?.text).toContain("(Not Ready)");
+    await expect(drawer.getByLabel("Target Subnet")).toHaveValue("sub-a");
+
+    await drawer.getByLabel("Target Subnet").selectOption({ value: "sub-a" });
+    await drawer.getByLabel("Workload Name").fill("vm-subnet-guard");
+
+    localState.subnets = localState.subnets.map((s) =>
+      s.id === "sub-a" ? { ...s, synced: false } : s
+    );
+    await screen.getByRole("button", "Audit History").tap();
+    await screen.getByRole("button", "Simulate Rollback").tap();
+    await screen.getByRole("button", /^Rollback Before #/).tap();
+    await screen.getByRole("button", "Close Audit History").tap();
+
+    await expect(drawer).toBeVisible();
+    await expect(drawer.getByLabel("Target Subnet")).toHaveValue("sub-a");
+    const updatedOptions = await browser.evaluate(() =>
+      Array.from(document.querySelectorAll("#wl-subnet option")).map((o) => ({
+        value: (o as HTMLOptionElement).value,
+        disabled: (o as HTMLOptionElement).disabled,
+        text: o.textContent ?? "",
+      }))
+    );
+    const subAOpt = updatedOptions.find((o) => o.value === "sub-a");
+    expect(subAOpt?.disabled).toBe(true);
+    expect(subAOpt?.text).toContain("(Not Ready)");
+
+    const validateBefore = localState.validateCalls;
+    const commitBefore = localState.commitCalls;
+    await drawer.getByRole("button", "Commit & Deploy").tap();
+    expect(localState.validateCalls).toBe(validateBefore);
+    expect(localState.commitCalls).toBe(commitBefore);
+    await expect(drawer.getByTestId("workload-validation-banner")).toContainText(
+      "Subnet sub-a is not ready"
+    );
+
+    await drawer.getByLabel("Target Subnet").selectOption({ value: "sub-b" });
+    await drawer.getByRole("button", "Commit & Deploy").tap();
+    await drawer.waitFor({ state: "hidden" });
+
+    const committedSpec = (
+      (localState.lastCommitPayload?.operations as Array<Record<string, unknown>>)?.[0]
+        ?.spec as Record<string, unknown>
+    ) ?? {};
+    const nics = (committedSpec.nics as Array<Record<string, unknown>>) ?? [];
+    expect(nics[0]?.subnet_id).toBe("sub-b");
   });
 });

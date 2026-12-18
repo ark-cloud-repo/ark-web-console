@@ -67,6 +67,9 @@ export function CreateWorkloadDrawer() {
   }>({ state: "idle", message: "" });
   const [submitError, setSubmitError] = useState<string | null>(null);
 
+  const [subnetInitialized, setSubnetInitialized] = useState(false);
+  const [subnetManual, setSubnetManual] = useState(false);
+
   const nameRef = useRef<HTMLInputElement>(null);
   const subnetRef = useRef<HTMLSelectElement>(null);
   const ipRef = useRef<HTMLInputElement>(null);
@@ -85,18 +88,19 @@ export function CreateWorkloadDrawer() {
     };
   }, []);
 
-  useEffect(() => {
-    if (!open || subnets.length === 0) return;
-    const current = subnets.find((s) => s.id === subnetId);
-    const hasReadySubnet = subnets.some((s) => s.synced !== false);
-    if (!current || (current.synced === false && hasReadySubnet)) {
-      setSubnetId(pickDefaultSubnetId(subnets));
-    }
-  }, [open, subnets, subnetId]);
+  const tenantSubnets = subnets.filter(
+    (s) =>
+      !s.tenantId ||
+      s.tenantId === activeTenant ||
+      SYSTEM_SUBNET_NAMES.has(s.name)
+  );
 
   useEffect(() => {
     validationSeqRef.current += 1;
     submitSeqRef.current += 1;
+    setSubnetId("");
+    setSubnetInitialized(false);
+    setSubnetManual(false);
     setValidationStatus({ state: "idle", message: "" });
     setSubmitError(null);
     setServerFieldError(ipRef.current, false);
@@ -104,9 +108,19 @@ export function CreateWorkloadDrawer() {
     setServerFieldError(subnetRef.current, false);
   }, [open, activeTenant]);
 
+  useEffect(() => {
+    if (!open || subnetInitialized || subnetManual || tenantSubnets.length === 0) {
+      return;
+    }
+    setSubnetId(pickDefaultSubnetId(tenantSubnets));
+    setSubnetInitialized(true);
+  }, [open, tenantSubnets, subnetInitialized, subnetManual]);
+
   if (!open) return null;
 
-  const selectedDrawerSubnet = subnets.find((s) => s.id === subnetId);
+  const selectedDrawerSubnet = tenantSubnets.find((s) => s.id === subnetId);
+  const isSubnetUnavailable = subnetId !== "" && !selectedDrawerSubnet;
+  const isSubnetInvalid = !selectedDrawerSubnet || selectedDrawerSubnet.synced === false;
 
   const buildOp = (tenantOverride?: string) => {
     const targetTenant = tenantOverride ?? activeTenant;
@@ -140,6 +154,7 @@ export function CreateWorkloadDrawer() {
 
   const runBlurValidation = async () => {
     if (!name.trim() && !staticIp.trim()) return;
+    if (isSubnetInvalid) return;
     const requestTenant = activeTenant;
     const reqSeq = ++validationSeqRef.current;
     const isCurrent = () =>
@@ -200,13 +215,15 @@ export function CreateWorkloadDrawer() {
       return;
     }
 
-    if (!selectedDrawerSubnet || selectedDrawerSubnet.synced === false) {
+    if (isSubnetInvalid) {
       setServerFieldError(subnetRef.current, true);
       setValidationStatus({
         state: "failed",
-        message: selectedDrawerSubnet
-          ? `Subnet ${selectedDrawerSubnet.name} is not ready (parent VPC or OVN switch missing).`
-          : "Select a ready target subnet before creating a workload.",
+        message: isSubnetUnavailable
+          ? `Selected subnet ${subnetId} is no longer available. Select a ready target subnet.`
+          : selectedDrawerSubnet
+            ? `Subnet ${selectedDrawerSubnet.name} is not ready (parent VPC or OVN switch missing).`
+            : "Select a ready target subnet before creating a workload.",
         field: "spec.nics.subnet_id",
       });
       subnetRef.current?.focus();
@@ -390,15 +407,25 @@ export function CreateWorkloadDrawer() {
               value={subnetId}
               onChange={(e) => {
                 setSubnetId(e.target.value);
+                setSubnetManual(true);
+                setSubnetInitialized(true);
                 setServerFieldError(e.currentTarget, false);
+                if (validationStatus.field === "spec.nics.subnet_id") {
+                  setValidationStatus({ state: "idle", message: "" });
+                }
               }}
               onBlur={() => void runBlurValidation()}
               className="mono-telemetry h-8 w-full rounded-[4px] border border-[#27272a] bg-[#09090b] px-2 text-[12px] text-[#fafafa]"
             >
-              {subnets.length === 0 ? (
+              {isSubnetUnavailable ? (
+                <option value={subnetId} disabled>
+                  {subnetId} (Unavailable — select another subnet)
+                </option>
+              ) : null}
+              {tenantSubnets.length === 0 && !isSubnetUnavailable ? (
                 <option value="">No subnets available</option>
               ) : (
-                subnets.map((subnet) => (
+                tenantSubnets.map((subnet) => (
                   <option
                     key={subnet.id}
                     value={subnet.id}
@@ -410,7 +437,14 @@ export function CreateWorkloadDrawer() {
                 ))
               )}
             </select>
-            {selectedDrawerSubnet?.synced === false ? (
+            {isSubnetUnavailable ? (
+              <span
+                id="wl-subnet-error"
+                className="mt-1 block text-[11px] text-[#f43f5e]"
+              >
+                Selected subnet {subnetId} is unavailable. Select a ready target subnet.
+              </span>
+            ) : selectedDrawerSubnet?.synced === false ? (
               <span
                 id="wl-subnet-error"
                 className="mt-1 block text-[11px] text-[#f43f5e]"
