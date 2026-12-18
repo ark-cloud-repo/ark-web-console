@@ -16,11 +16,19 @@ const DEFAULT_VM_IMAGE = "quay.io/kubevirt/cirros-container-disk-demo:latest";
 const DEFAULT_POD_IMAGE = "nginx:1.27-alpine";
 const SYSTEM_SUBNET_NAMES = new Set(["join", "ovn-default"]);
 
-function pickDefaultSubnetId(subnets: { id: string; name: string }[]): string {
-  const tenantSubnet = subnets.find((s) => !SYSTEM_SUBNET_NAMES.has(s.name));
-  if (tenantSubnet) return tenantSubnet.id;
-  const ovnDefault = subnets.find((s) => s.name === "ovn-default");
-  if (ovnDefault) return ovnDefault.id;
+function pickDefaultSubnetId(
+  subnets: { id: string; name: string; synced?: boolean }[]
+): string {
+  const readyTenant = subnets.find(
+    (s) => !SYSTEM_SUBNET_NAMES.has(s.name) && s.synced !== false
+  );
+  if (readyTenant) return readyTenant.id;
+  const readyOvnDefault = subnets.find(
+    (s) => s.name === "ovn-default" && s.synced !== false
+  );
+  if (readyOvnDefault) return readyOvnDefault.id;
+  const anyReady = subnets.find((s) => s.synced !== false);
+  if (anyReady) return anyReady.id;
   return subnets[0]?.id ?? "";
 }
 
@@ -59,6 +67,9 @@ export function CreateWorkloadDrawer() {
   }>({ state: "idle", message: "" });
   const [submitError, setSubmitError] = useState<string | null>(null);
 
+  const [subnetInitialized, setSubnetInitialized] = useState(false);
+  const [subnetManual, setSubnetManual] = useState(false);
+
   const nameRef = useRef<HTMLInputElement>(null);
   const subnetRef = useRef<HTMLSelectElement>(null);
   const ipRef = useRef<HTMLInputElement>(null);
@@ -77,26 +88,39 @@ export function CreateWorkloadDrawer() {
     };
   }, []);
 
-  useEffect(() => {
-    if (!open) return;
-    if (
-      (!subnetId || !subnets.some((s) => s.id === subnetId)) &&
-      subnets.length > 0
-    ) {
-      setSubnetId(pickDefaultSubnetId(subnets));
-    }
-  }, [open, subnets, subnetId]);
+  const tenantSubnets = subnets.filter(
+    (s) =>
+      !s.tenantId ||
+      s.tenantId === activeTenant ||
+      SYSTEM_SUBNET_NAMES.has(s.name)
+  );
 
   useEffect(() => {
     validationSeqRef.current += 1;
     submitSeqRef.current += 1;
+    setSubnetId("");
+    setSubnetInitialized(false);
+    setSubnetManual(false);
     setValidationStatus({ state: "idle", message: "" });
     setSubmitError(null);
     setServerFieldError(ipRef.current, false);
     setServerFieldError(nameRef.current, false);
+    setServerFieldError(subnetRef.current, false);
   }, [open, activeTenant]);
 
+  useEffect(() => {
+    if (!open || subnetInitialized || subnetManual || tenantSubnets.length === 0) {
+      return;
+    }
+    setSubnetId(pickDefaultSubnetId(tenantSubnets));
+    setSubnetInitialized(true);
+  }, [open, tenantSubnets, subnetInitialized, subnetManual]);
+
   if (!open) return null;
+
+  const selectedDrawerSubnet = tenantSubnets.find((s) => s.id === subnetId);
+  const isSubnetUnavailable = subnetId !== "" && !selectedDrawerSubnet;
+  const isSubnetInvalid = !selectedDrawerSubnet || selectedDrawerSubnet.synced === false;
 
   const buildOp = (tenantOverride?: string) => {
     const targetTenant = tenantOverride ?? activeTenant;
@@ -130,6 +154,7 @@ export function CreateWorkloadDrawer() {
 
   const runBlurValidation = async () => {
     if (!name.trim() && !staticIp.trim()) return;
+    if (isSubnetInvalid) return;
     const requestTenant = activeTenant;
     const reqSeq = ++validationSeqRef.current;
     const isCurrent = () =>
@@ -187,6 +212,21 @@ export function CreateWorkloadDrawer() {
         syncFieldAria(firstInvalid, true, true);
         firstInvalid.focus();
       }
+      return;
+    }
+
+    if (isSubnetInvalid) {
+      setServerFieldError(subnetRef.current, true);
+      setValidationStatus({
+        state: "failed",
+        message: isSubnetUnavailable
+          ? `Selected subnet ${subnetId} is no longer available. Select a ready target subnet.`
+          : selectedDrawerSubnet
+            ? `Subnet ${selectedDrawerSubnet.name} is not ready (parent VPC or OVN switch missing).`
+            : "Select a ready target subnet before creating a workload.",
+        field: "spec.nics.subnet_id",
+      });
+      subnetRef.current?.focus();
       return;
     }
 
@@ -363,21 +403,55 @@ export function CreateWorkloadDrawer() {
               required
               aria-label="Target Subnet"
               aria-invalid="false"
+              data-error="wl-subnet-error"
               value={subnetId}
-              onChange={(e) => setSubnetId(e.target.value)}
+              onChange={(e) => {
+                setSubnetId(e.target.value);
+                setSubnetManual(true);
+                setSubnetInitialized(true);
+                setServerFieldError(e.currentTarget, false);
+                if (validationStatus.field === "spec.nics.subnet_id") {
+                  setValidationStatus({ state: "idle", message: "" });
+                }
+              }}
               onBlur={() => void runBlurValidation()}
               className="mono-telemetry h-8 w-full rounded-[4px] border border-[#27272a] bg-[#09090b] px-2 text-[12px] text-[#fafafa]"
             >
-              {subnets.length === 0 ? (
+              {isSubnetUnavailable ? (
+                <option value={subnetId} disabled>
+                  {subnetId} (Unavailable — select another subnet)
+                </option>
+              ) : null}
+              {tenantSubnets.length === 0 && !isSubnetUnavailable ? (
                 <option value="">No subnets available</option>
               ) : (
-                subnets.map((subnet) => (
-                  <option key={subnet.id} value={subnet.id}>
+                tenantSubnets.map((subnet) => (
+                  <option
+                    key={subnet.id}
+                    value={subnet.id}
+                    disabled={subnet.synced === false}
+                  >
                     {subnet.name} ({subnet.cidrBlock} · VLAN {subnet.vlanId})
+                    {subnet.synced === false ? " (Not Ready)" : ""}
                   </option>
                 ))
               )}
             </select>
+            {isSubnetUnavailable ? (
+              <span
+                id="wl-subnet-error"
+                className="mt-1 block text-[11px] text-[#f43f5e]"
+              >
+                Selected subnet {subnetId} is unavailable. Select a ready target subnet.
+              </span>
+            ) : selectedDrawerSubnet?.synced === false ? (
+              <span
+                id="wl-subnet-error"
+                className="mt-1 block text-[11px] text-[#f43f5e]"
+              >
+                Selected subnet is not ready (parent VPC or OVN switch missing).
+              </span>
+            ) : null}
           </div>
 
           <div>

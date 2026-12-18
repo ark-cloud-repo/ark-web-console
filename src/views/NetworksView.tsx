@@ -12,7 +12,7 @@ import {
   buildTransactionOperation,
   useTransactionStore,
 } from "../store/transactionStore";
-import { syncFieldAria } from "../utils/formA11y";
+import { setServerFieldError, syncFieldAria } from "../utils/formA11y";
 
 const SYSTEM_SUBNET_NAMES = new Set(["join", "ovn-default"]);
 
@@ -38,6 +38,8 @@ export function NetworksView() {
   const [networkTab, setNetworkTab] = useState<"tables" | "patchbay">("tables");
 
   const [selectedVpcId, setSelectedVpcId] = useState<string>("");
+  const [createVpcId, setCreateVpcId] = useState<string>("");
+  const [createVpcManual, setCreateVpcManual] = useState<boolean>(false);
   const [subnetName, setSubnetName] = useState("");
   const [cidrBlock, setCidrBlock] = useState("10.20.4.0/24");
   const [gatewayIp, setGatewayIp] = useState("10.20.4.1");
@@ -52,6 +54,7 @@ export function NetworksView() {
   const vpcHeadingId = useId();
   const subnetHeadingId = useId();
   const drawerHeadingId = useId();
+  const vpcRef = useRef<HTMLSelectElement>(null);
   const mountedRef = useRef(true);
   const validationSeqRef = useRef(0);
   const submitSeqRef = useRef(0);
@@ -68,9 +71,16 @@ export function NetworksView() {
   }, []);
 
   useEffect(() => {
+    setCreateVpcId("");
+    setCreateVpcManual(false);
+    setServerFieldError(vpcRef.current, false);
+  }, [createSubnetOpen]);
+
+  useEffect(() => {
     validationSeqRef.current += 1;
     submitSeqRef.current += 1;
     setValidationNote(null);
+    setServerFieldError(vpcRef.current, false);
   }, [createSubnetOpen, activeTenant]);
 
   useEffect(() => {
@@ -79,13 +89,35 @@ export function NetworksView() {
   }, [activeTenant]);
 
   useEffect(() => {
-    if (
-      (!selectedVpcId || !vpcs.some((v) => v.id === selectedVpcId)) &&
-      vpcs.length > 0
-    ) {
+    if (vpcs.length === 0) {
+      if (selectedVpcId !== "") {
+        setSelectedVpcId("");
+      }
+      return;
+    }
+    if (!selectedVpcId || !vpcs.some((v) => v.id === selectedVpcId)) {
       setSelectedVpcId(vpcs[0].id);
     }
   }, [vpcs, selectedVpcId]);
+
+  const tenantVpcs = vpcs.filter(
+    (v) =>
+      (!v.tenantId || v.tenantId === activeTenant) &&
+      v.id !== "ovn-cluster" &&
+      v.name !== "ovn-cluster"
+  );
+  const validVpcIds = new Set<string>(["ovn-cluster", ...tenantVpcs.map((v) => v.id)]);
+  const validSelectedVpcId =
+    selectedVpcId && validVpcIds.has(selectedVpcId) ? selectedVpcId : "";
+  const defaultCreateVpcId = validSelectedVpcId || tenantVpcs[0]?.id || "ovn-cluster";
+  const createVpcMissing =
+    createVpcManual && createVpcId !== "" && !validVpcIds.has(createVpcId);
+  const effectiveCreateVpcId = createVpcMissing
+    ? ""
+    : validVpcIds.has(createVpcId)
+      ? createVpcId
+      : defaultCreateVpcId;
+  const displayCreateVpcId = createVpcMissing ? createVpcId : effectiveCreateVpcId;
 
   const visibleSubnets = selectedVpcId
     ? subnets.filter((s) => s.vpcId === selectedVpcId)
@@ -98,7 +130,7 @@ export function NetworksView() {
       tenantId: tenantOverride ?? activeTenant,
       targetName: subnetName.trim() || "draft-subnet",
       spec: {
-        vpc_id: selectedVpcId || vpcs[0]?.id || "vpc-prod",
+        vpc_id: effectiveCreateVpcId,
         name: subnetName.trim(),
         cidr_block: cidrBlock.trim(),
         gateway_ip: gatewayIp.trim(),
@@ -110,6 +142,7 @@ export function NetworksView() {
 
   const handleBlurValidate = async () => {
     if (!subnetName.trim() && !cidrBlock.trim()) return;
+    if (createVpcMissing || !effectiveCreateVpcId) return;
     const requestTenant = activeTenant;
     const reqSeq = ++validationSeqRef.current;
     const isCurrent = () =>
@@ -150,6 +183,15 @@ export function NetworksView() {
         syncFieldAria(firstInvalid, true, true);
         firstInvalid.focus();
       }
+      return;
+    }
+    if (createVpcMissing || !effectiveCreateVpcId) {
+      setServerFieldError(vpcRef.current, true);
+      setValidationNote({
+        ok: false,
+        text: "Selected VPC is no longer available. Select a valid Target VPC before creating a subnet.",
+      });
+      vpcRef.current?.focus();
       return;
     }
     const requestTenant = activeTenant;
@@ -483,6 +525,52 @@ export function NetworksView() {
             className="flex flex-1 flex-col justify-between p-4"
           >
             <div className="space-y-3">
+              <div>
+                <label
+                  htmlFor="sub-vpc"
+                  className="mb-1 block text-[11px] uppercase tracking-wider text-[#a1a1aa]"
+                >
+                  Target VPC
+                </label>
+                <select
+                  ref={vpcRef}
+                  id="sub-vpc"
+                  aria-label="Target VPC"
+                  aria-invalid={createVpcMissing ? "true" : "false"}
+                  value={displayCreateVpcId}
+                  onChange={(e) => {
+                    setCreateVpcId(e.target.value);
+                    setCreateVpcManual(true);
+                    setServerFieldError(e.currentTarget, false);
+                    setValidationNote(null);
+                  }}
+                  onBlur={() => void handleBlurValidate()}
+                  className="mono-telemetry h-8 w-full rounded-[4px] border border-[#27272a] bg-[#09090b] px-2 text-[12px] text-[#fafafa]"
+                >
+                  {createVpcMissing ? (
+                    <option value={createVpcId} disabled>
+                      {createVpcId} (Unavailable — select a VPC)
+                    </option>
+                  ) : null}
+                  <option value="ovn-cluster">
+                    ovn-cluster (Shared Default Cluster VPC)
+                  </option>
+                  {tenantVpcs.map((vpc) => (
+                    <option key={vpc.id} value={vpc.id}>
+                      {vpc.name} ({vpc.cidrBlock})
+                    </option>
+                  ))}
+                </select>
+                {createVpcMissing ? (
+                  <span
+                    id="sub-vpc-error"
+                    className="mt-1 block text-[11px] text-[#f43f5e]"
+                  >
+                    Selected VPC {createVpcId} is unavailable for {activeTenant}. Reselect a valid Target VPC.
+                  </span>
+                ) : null}
+              </div>
+
               <div>
                 <label
                   htmlFor="sub-name"
