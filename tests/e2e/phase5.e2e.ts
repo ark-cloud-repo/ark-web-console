@@ -6656,4 +6656,69 @@ describe("Phase 6 Glance Image Catalog UI E2E", () => {
       releaseDrainPool();
     }
   });
+
+  test("rejects zero-filled WWNs regardless of naa. or 0x prefix while preserving valid WWNs", async ({
+    app,
+    screen,
+    browser,
+  }) => {
+    const state = createPhase5State();
+    const freshTs = new Date().toISOString();
+    state.nodeDisks.push(
+      {
+        nodeName: "ark-node-01",
+        devPath: "/dev/sdl",
+        stableId: "/dev/disk/by-id/scsi-36000000000000000_ARK-ZERO-NAA",
+        wwn: "naa.0000000000000000",
+        serial: "ARK-ZERO-NAA",
+        model: "ZeroNAA",
+        sizeBytes: "53687091200",
+        rotational: false,
+        transport: 5,
+        partitionCount: 0,
+        filesystem: "",
+        mountpoint: "",
+        classification: 4,
+        claimedBy: "",
+        claimPhase: 1,
+        observedAt: freshTs,
+        reportGeneration: "1",
+      },
+      {
+        nodeName: "ark-node-01",
+        devPath: "/dev/sdm",
+        stableId: "/dev/disk/by-id/scsi-36000000000000001_ARK-ZERO-HEX",
+        wwn: "0x0000000000000000",
+        serial: "ARK-ZERO-HEX",
+        model: "ZeroHex",
+        sizeBytes: "53687091200",
+        rotational: false,
+        transport: 5,
+        partitionCount: 0,
+        filesystem: "",
+        mountpoint: "",
+        classification: 4,
+        claimedBy: "",
+        claimPhase: 1,
+        observedAt: freshTs,
+        reportGeneration: "1",
+      }
+    );
+    await mountPhase5Mocks(browser, state);
+    await app.open("/");
+    await screen.getByRole("button", /^Storage/).tap();
+    await screen.getByTestId("storage-tab-disks").tap();
+    const panel = screen.getByTestId("storage-node-disks-panel");
+    await panel.waitFor();
+
+    await expect(panel.getByTestId("select-disk-_dev_sdb")).toBeVisible();
+    await expect(panel.getByTestId("node-disk-row-_dev_sdl")).toContainText("UNIDENTIFIABLE");
+    await expect(panel.getByTestId("locked-disk-_dev_sdl")).toBeVisible();
+    await expect(panel.getByTestId("select-disk-_dev_sdl")).toHaveCount(0);
+
+    await expect(panel.getByTestId("node-disk-row-_dev_sdm")).toContainText("UNIDENTIFIABLE");
+    await expect(panel.getByTestId("locked-disk-_dev_sdm")).toBeVisible();
+    await expect(panel.getByTestId("select-disk-_dev_sdm")).toHaveCount(0);
+    expect(state.provisionNodeDiskCalls.length).toBe(0);
+  });
 });
