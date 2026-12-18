@@ -5,6 +5,7 @@ import {
   HardDrive,
   Layers,
   Plus,
+  Rocket,
   Search,
   Trash2,
   Upload,
@@ -133,7 +134,11 @@ const IMAGE_STATUS_ALLOWLIST: Array<[RegExp, string]> = [
   [/^Awaiting upload stream$/i, "Awaiting upload stream"],
   [/^Uploading chunks$/i, "Uploading chunks"],
   [/^Awaiting verification and DataSource readiness$/i, "Awaiting verification and DataSource readiness"],
+  [/^Verified image awaiting DataSource readiness$/i, "Verified image awaiting DataSource readiness"],
+  [/^Verified image awaiting DataVolume$/i, "Verified image awaiting DataVolume"],
   [/^Awaiting DataVolume verification$/i, "Awaiting DataVolume verification"],
+  [/^Orphaned unverified image referenced by workload$/i, "Orphaned unverified image referenced by workload"],
+  [/^Upload interrupted before verification \(cleanup pending retry\)$/i, "Upload interrupted before verification (cleanup pending retry)"],
   [/^Importing via pinned-IP downloader$/i, "Importing via pinned-IP downloader"],
   [/^ImportInProgress$/i, "ImportInProgress"],
   [/^ImportScheduled$/i, "ImportScheduled"],
@@ -327,6 +332,9 @@ function isInFlight(status: ImageStatus): boolean {
 export function ImagesView() {
   const images = useClusterStore((s) => s.images);
   const storagePools = useClusterStore((s) => s.storagePools);
+  const setActiveNav = useClusterStore((s) => s.setActiveNav);
+  const setLaunchImagePresetId = useClusterStore((s) => s.setLaunchImagePresetId);
+  const setCreateWorkloadOpen = useClusterStore((s) => s.setCreateWorkloadOpen);
   const upsertCatalogImage = useClusterStore((s) => s.upsertCatalogImage);
   const removeCatalogImage = useClusterStore((s) => s.removeCatalogImage);
   const applyMutationReceipt = useClusterStore((s) => s.applyMutationReceipt);
@@ -786,6 +794,12 @@ export function ImagesView() {
     }
   };
 
+  const handleLaunchVm = (img: CatalogImage) => {
+    setLaunchImagePresetId(img.id);
+    setActiveNav("workloads");
+    setCreateWorkloadOpen(true);
+  };
+
   const handleConfirmDelete = async () => {
     if (!deleteTarget) return;
     setDeletePending(true);
@@ -1041,6 +1055,16 @@ export function ImagesView() {
                     </td>
                     <td className="px-3.5 py-2.5 text-right">
                       <div className="inline-flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          data-testid={`launch-vm-${img.id}`}
+                          disabled={img.status !== ImageStatus.READY}
+                          onClick={() => handleLaunchVm(img)}
+                          className="inline-flex h-7 items-center gap-1 rounded-[4px] border border-[#528bff]/50 bg-[#528bff]/15 px-2 text-[11px] font-medium text-[#e6e9ef] hover:bg-[#528bff]/30 disabled:cursor-not-allowed disabled:opacity-40"
+                        >
+                          <Rocket className="h-3 w-3 text-[#528bff]" />
+                          <span>Launch VM</span>
+                        </button>
                         <button
                           type="button"
                           data-testid={`delete-image-${img.id}`}
