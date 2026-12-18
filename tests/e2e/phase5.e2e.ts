@@ -45,6 +45,8 @@ interface Phase5MockState {
   setDefaultStoragePoolCalls: Array<Record<string, unknown>>;
   watchStorageBackendsScriptQueue: Array<{
     frames: Array<Record<string, unknown>>;
+    beforeFulfill?: () => Promise<void>;
+    mutateState?: () => void;
   }>;
   activities: Array<Record<string, unknown>>;
   lastCommitPayload: Record<string, unknown> | null;
@@ -1080,24 +1082,36 @@ async function mountPhase5Mocks(browser: Browser, state: Phase5MockState) {
     if (url.endsWith("StorageAdminService/WatchStorageBackends")) {
       const nextScript = state.watchStorageBackendsScriptQueue.shift();
       if (nextScript) {
+        if (nextScript.beforeFulfill) {
+          await nextScript.beforeFulfill();
+        }
+        if (nextScript.mutateState) {
+          nextScript.mutateState();
+        }
         const parts = [
           ...nextScript.frames.map((frame) => encodeConnectFrame(frame)),
           encodeConnectEndFrame(),
         ];
+        try {
+          await route.fulfill({
+            status: 200,
+            headers: CORS_HEADERS,
+            contentType: "application/connect+json",
+            body: Buffer.concat(parts),
+          });
+        } catch {
+        }
+        return;
+      }
+      try {
         await route.fulfill({
           status: 200,
           headers: CORS_HEADERS,
           contentType: "application/connect+json",
-          body: Buffer.concat(parts),
+          body: encodeConnectEndFrame(),
         });
-        return;
+      } catch {
       }
-      await route.fulfill({
-        status: 200,
-        headers: CORS_HEADERS,
-        contentType: "application/connect+json",
-        body: encodeConnectEndFrame(),
-      });
       return;
     }
     if (url.endsWith("StorageAdminService/SetStorageBackendEnabled")) {
@@ -4913,5 +4927,592 @@ describe("Phase 6 Glance Image Catalog UI E2E", () => {
     await expect(screen.getByTestId("storage-pool-card-nfs-empty")).toHaveCount(0);
     await expect(screen.getByTestId("pool-reconciling-nfs-nas")).toHaveCount(0);
     await expect(screen.getByTestId("storage-pool-card-nfs-nas")).toContainText("DEFAULT");
+  });
+
+  test("masks synthetic secrets in storage errors and statusDetail and clears iSCSI YAML across switch, close, and failed submit", async ({
+    app,
+    screen,
+    browser,
+  }) => {
+    const s = createPhase5State();
+    let releaseStreamGate!: () => void;
+    const streamGate = new Promise<void>((resolve) => {
+      releaseStreamGate = resolve;
+    });
+    const badStatusDetail = 'chap_password=stream)SYNTHETIC_STREAM {"token":"STREAM_SECRET_44"}';
+    s.watchStorageBackendsScriptQueue.push({
+      beforeFulfill: () => streamGate,
+      mutateState: () => {
+        s.storageBackends[4].statusDetail = badStatusDetail;
+      },
+      frames: [
+        {
+          eventType: 2,
+          backend: {
+            ...s.storageBackends[4],
+            statusDetail: badStatusDetail,
+          },
+        },
+      ],
+    });
+    await mountPhase5Mocks(browser, s);
+    await app.open("/");
+
+    await screen.getByRole("button", /^Storage/).tap();
+    await screen.getByTestId("storage-tab-backends").tap();
+    await expect(screen.getByTestId("csi-backend-card-rook-ceph")).toBeVisible();
+    releaseStreamGate();
+    await expect(screen.getByTestId("csi-backend-card-rook-ceph")).toContainText(
+      "CSI backend degraded"
+    );
+    const streamBodyText = await browser.evaluate(() => document.body.innerText);
+    expect(streamBodyText).not.toContain("SYNTHETIC_STREAM");
+    expect(streamBodyText).not.toContain("STREAM_SECRET_44");
+
+    await screen.getByTestId("add-storage-pool-btn").tap();
+    const drawer = screen.getByTestId("storage-backend-drawer");
+    await drawer.waitFor();
+    await drawer.getByTestId("storage-backend-kind-select").selectOption({ value: "3" });
+    await drawer.getByTestId("storage-iscsi-chap-user-input").fill("chap-op");
+    await drawer.getByTestId("storage-iscsi-chap-pass-input").fill("SYNTHETIC_CHAP_11");
+    await drawer
+      .getByTestId("storage-iscsi-config-textarea")
+      .fill("apiKey: YAML_UNSENT_SECRET_77");
+
+    await drawer.getByTestId("storage-backend-kind-select").selectOption({ value: "1" });
+    await drawer.getByTestId("storage-backend-kind-select").selectOption({ value: "3" });
+    await expect(drawer.getByTestId("storage-iscsi-chap-user-input")).toHaveValue("");
+    await expect(drawer.getByTestId("storage-iscsi-config-textarea")).toHaveValue("");
+
+    await drawer.getByTestId("storage-iscsi-chap-pass-input").fill("SYNTHETIC_CHAP_22");
+    await drawer
+      .getByTestId("storage-iscsi-config-textarea")
+      .fill("driver: freenas\nsecret: YAML_SUBMIT_SECRET_55");
+    s.failNextStorageAdminMessage =
+      'chap_password=demo)SYNTHETIC {"password":"JSON_SECRET_99"} driver_yaml_secret: YAML_TOK_88';
+    await drawer.getByTestId("storage-drawer-submit-btn").tap();
+
+    await expect(drawer.getByTestId("storage-drawer-error")).toContainText(
+      "Storage pool operation failed."
+    );
+    await expect(drawer.getByTestId("storage-iscsi-config-textarea")).toHaveValue("");
+
+    const bodyAndStorage = await browser.evaluate(() => ({
+      text: document.body.innerText,
+      storage: JSON.stringify(window.localStorage),
+    }));
+    for (const secretToken of [
+      "SYNTHETIC",
+      "JSON_SECRET_99",
+      "YAML_TOK_88",
+      "SYNTHETIC_STREAM",
+      "STREAM_SECRET_44",
+      "YAML_UNSENT_SECRET_77",
+      "SYNTHETIC_CHAP_11",
+      "SYNTHETIC_CHAP_22",
+      "YAML_SUBMIT_SECRET_55",
+    ]) {
+      expect(bodyAndStorage.text).not.toContain(secretToken);
+      expect(bodyAndStorage.storage).not.toContain(secretToken);
+    }
+
+    await drawer.getByRole("button", "Cancel").tap();
+    await drawer.waitFor({ state: "hidden" });
+    await screen.getByTestId("add-storage-pool-btn").tap();
+    await drawer.waitFor();
+    await drawer.getByTestId("storage-backend-kind-select").selectOption({ value: "3" });
+    await expect(drawer.getByTestId("storage-iscsi-config-textarea")).toHaveValue("");
+    await drawer.getByTestId("storage-pool-name-input").fill("san-block-reopen");
+    await drawer.getByTestId("storage-drawer-submit-btn").tap();
+    await drawer.waitFor({ state: "hidden" });
+    const reopenIscsi = (s.createStoragePoolCalls[1]?.iscsi as Record<string, unknown>) ?? {};
+    expect(reopenIscsi.chapPassword ?? "").toBe("");
+    expect(reopenIscsi.driverConfigYaml ?? "").toBe("");
+  });
+
+  test("rejects dot-segment local paths, enforces NFS mount option allowlist, and blocks stale Edit Paths when PVCs bind or paths drift", async ({
+    app,
+    screen,
+    browser,
+  }) => {
+    const s = createPhase5State();
+    await mountPhase5Mocks(browser, s);
+    await app.open("/");
+
+    await screen.getByRole("button", /^Storage/).tap();
+    await screen.getByTestId("storage-tab-backends").tap();
+    await screen.getByTestId("add-storage-pool-btn").tap();
+    const drawer = screen.getByTestId("storage-backend-drawer");
+    await drawer.waitFor();
+
+    await drawer.getByTestId("storage-backend-kind-select").selectOption({ value: "1" });
+    for (const badPath of ["/var/lib/./etcd", "/var/lib/.", "/var/mnt/fast-a/."]) {
+      await drawer.getByTestId("local-path-input-0").fill(badPath);
+      await drawer.getByTestId("storage-drawer-submit-btn").tap();
+      await expect(drawer.getByTestId("storage-drawer-error")).toBeVisible();
+    }
+    expect(s.createStoragePoolCalls).toHaveLength(0);
+
+    await drawer.getByTestId("storage-backend-kind-select").selectOption({ value: "2" });
+    for (const badOpts of ["nfsvers=4.1,exec,badopt=1", "proto=rdma", "nfsvers=4.1,"]) {
+      await drawer.getByTestId("storage-nfs-options-input").fill(badOpts);
+      await drawer.getByTestId("storage-drawer-submit-btn").tap();
+      await expect(drawer.getByTestId("storage-drawer-error")).toBeVisible();
+    }
+    expect(s.createStoragePoolCalls).toHaveLength(0);
+
+    await drawer.getByTestId("storage-nfs-options-input").fill("nfsvers=4.1,hard,noatime,rsize=131072");
+    await drawer.getByTestId("storage-drawer-submit-btn").tap();
+    await drawer.waitFor({ state: "hidden" });
+    expect(s.createStoragePoolCalls).toHaveLength(1);
+    expect((s.createStoragePoolCalls[0]?.nfs as Record<string, unknown>)?.mountOptions).toEqual([
+      "nfsvers=4.1",
+      "hard",
+      "noatime",
+      "rsize=131072",
+    ]);
+
+    const pvcBindState = createPhase5State();
+    let releasePvcBind!: () => void;
+    const pvcBindGate = new Promise<void>((resolve) => {
+      releasePvcBind = resolve;
+    });
+    pvcBindState.watchStorageBackendsScriptQueue.push({
+      beforeFulfill: () => pvcBindGate,
+      mutateState: () => {
+        pvcBindState.storagePools[0].boundPvcCount = 1;
+        pvcBindState.storageBackends[0].boundPvcCount = 1;
+      },
+      frames: [
+        {
+          eventType: 2,
+          pool: { ...pvcBindState.storagePools[0], boundPvcCount: 1 },
+          backend: { ...pvcBindState.storageBackends[0], boundPvcCount: 1 },
+        },
+      ],
+    });
+    await mountPhase5Mocks(browser, pvcBindState);
+    await app.open("/");
+    await screen.getByRole("button", /^Storage/).tap();
+    await screen.getByTestId("storage-tab-backends").tap();
+
+    await screen.getByTestId("edit-pool-local-path").tap();
+    await drawer.waitFor();
+    await drawer.getByTestId("storage-add-local-path-btn").tap();
+    await drawer.getByTestId("local-path-input-1").fill("/var/mnt/nvme-new");
+    await drawer.getByTestId("remove-local-path-0").tap();
+
+    releasePvcBind();
+    await expect(screen.getByTestId("storage-pool-capacity-local-path")).toContainText("1 PVCs");
+    await drawer.getByTestId("storage-drawer-submit-btn").tap();
+    await expect(drawer.getByTestId("storage-drawer-error")).toContainText(
+      "Bound PVCs appeared on this pool"
+    );
+    expect(pvcBindState.updateStoragePoolCalls).toHaveLength(0);
+
+    const driftState = createPhase5State();
+    let releaseDrift!: () => void;
+    const driftGate = new Promise<void>((resolve) => {
+      releaseDrift = resolve;
+    });
+    const driftedMap = [
+      { node: "ark-node-01", paths: ["/var/mnt/local-path", "/var/mnt/external-added"] },
+    ];
+    driftState.watchStorageBackendsScriptQueue.push({
+      beforeFulfill: () => driftGate,
+      mutateState: () => {
+        driftState.storagePools[0].usedBytes = "42949672960";
+        driftState.storageBackends[0].localPathMap = driftedMap;
+      },
+      frames: [
+        {
+          eventType: 2,
+          pool: { ...driftState.storagePools[0], usedBytes: "42949672960" },
+          backend: { ...driftState.storageBackends[0], localPathMap: driftedMap },
+        },
+      ],
+    });
+    await mountPhase5Mocks(browser, driftState);
+    await app.open("/");
+    await screen.getByRole("button", /^Storage/).tap();
+    await screen.getByTestId("storage-tab-backends").tap();
+
+    await screen.getByTestId("edit-pool-local-path").tap();
+    await drawer.waitFor();
+    await drawer.getByTestId("storage-add-local-path-btn").tap();
+    await drawer.getByTestId("local-path-input-1").fill("/var/mnt/local-added");
+
+    releaseDrift();
+    await expect(screen.getByTestId("storage-pool-capacity-local-path")).toContainText("40 GiB");
+    await drawer.getByTestId("storage-drawer-submit-btn").tap();
+    await expect(drawer.getByTestId("storage-drawer-error")).toContainText("changed on the cluster");
+    expect(driftState.updateStoragePoolCalls).toHaveLength(0);
+  });
+
+  test("enforces strict READY backend check for Set Default across modal-open stream changes and active reconciling", async ({
+    app,
+    screen,
+    browser,
+  }) => {
+    const s = createPhase5State();
+    s.storageBackends.push({
+      id: "backend-unspec",
+      displayName: "Unspecified CSI",
+      kind: 2,
+      csiDriver: "unspec.csi.io",
+      namespace: "csi-unspec",
+      enabled: false,
+      systemProtected: false,
+      supportsRwx: false,
+      status: 0,
+      statusDetail: "",
+      readyPods: 0,
+      desiredPods: 0,
+      poolCount: 1,
+      boundPvcCount: 0,
+      localPathMap: [],
+    });
+    s.storagePools.push(
+      {
+        name: "nfs-nas",
+        csiDriver: "nfs.csi.k8s.io",
+        totalBytes: "549755813888",
+        usedBytes: "0",
+        defaultPool: false,
+        supportsRwx: true,
+        backendId: "csi-driver-nfs",
+        boundPvcCount: 0,
+        reclaimPolicy: "Retain",
+        volumeBindingMode: "Immediate",
+        parameters: { server: "192.168.200.40", share: "/mnt/tank/nas" },
+        draining: false,
+      },
+      {
+        name: "pool-missing-backend",
+        csiDriver: "missing.csi.io",
+        totalBytes: "107374182400",
+        usedBytes: "0",
+        defaultPool: false,
+        supportsRwx: false,
+        backendId: "deleted-driver",
+        boundPvcCount: 0,
+        reclaimPolicy: "Retain",
+        volumeBindingMode: "Immediate",
+        parameters: {},
+        draining: false,
+      },
+      {
+        name: "pool-unspec-backend",
+        csiDriver: "unspec.csi.io",
+        totalBytes: "107374182400",
+        usedBytes: "0",
+        defaultPool: false,
+        supportsRwx: false,
+        backendId: "backend-unspec",
+        boundPvcCount: 0,
+        reclaimPolicy: "Retain",
+        volumeBindingMode: "Immediate",
+        parameters: {},
+        draining: false,
+      }
+    );
+    let releaseDegrade!: () => void;
+    const degradeGate = new Promise<void>((resolve) => {
+      releaseDegrade = resolve;
+    });
+    s.watchStorageBackendsScriptQueue.push({
+      beforeFulfill: () => degradeGate,
+      mutateState: () => {
+        s.storageBackends[1].status = 0;
+        s.storagePools[1].boundPvcCount = 7;
+      },
+      frames: [
+        {
+          eventType: 2,
+          backend: { ...s.storageBackends[1], status: 0 },
+          pool: { ...s.storagePools[1], boundPvcCount: 7 },
+        },
+      ],
+    });
+
+    await mountPhase5Mocks(browser, s);
+    await app.open("/");
+    await screen.getByRole("button", /^Storage/).tap();
+    await screen.getByTestId("storage-tab-backends").tap();
+
+    await expect(screen.getByTestId("set-default-pool-pool-missing-backend")).toBeDisabled();
+    await expect(screen.getByTestId("set-default-pool-pool-unspec-backend")).toBeDisabled();
+
+    await screen.getByTestId("set-default-pool-nfs-nas").tap();
+    const modal = screen.getByTestId("set-default-confirm-modal");
+    await modal.waitFor();
+    await expect(modal.getByTestId("confirm-set-default-btn")).toBeEnabled();
+
+    releaseDegrade();
+    await expect(screen.getByTestId("storage-pool-capacity-nfs-nas")).toContainText("7 PVCs");
+    await expect(modal.getByTestId("set-default-modal-error")).toContainText("not Ready");
+    await expect(modal.getByTestId("confirm-set-default-btn")).toBeDisabled();
+    await browser.evaluate(() => {
+      const btn = document.querySelector(
+        '[data-testid="confirm-set-default-btn"]'
+      ) as HTMLButtonElement | null;
+      btn?.click();
+      return Boolean(btn);
+    });
+    expect(s.setDefaultStoragePoolCalls).toHaveLength(0);
+
+    const vanishState = createPhase5State();
+    vanishState.storagePools.push({
+      name: "nfs-nas",
+      csiDriver: "nfs.csi.k8s.io",
+      totalBytes: "549755813888",
+      usedBytes: "0",
+      defaultPool: false,
+      supportsRwx: true,
+      backendId: "csi-driver-nfs",
+      boundPvcCount: 0,
+      reclaimPolicy: "Retain",
+      volumeBindingMode: "Immediate",
+      parameters: { server: "192.168.200.40", share: "/mnt/tank/nas" },
+      draining: false,
+    });
+    let releaseVanish!: () => void;
+    const vanishGate = new Promise<void>((resolve) => {
+      releaseVanish = resolve;
+    });
+    vanishState.watchStorageBackendsScriptQueue.push({
+      beforeFulfill: () => vanishGate,
+      mutateState: () => {
+        vanishState.storageBackends = vanishState.storageBackends.filter(
+          (b) => b.id !== "csi-driver-nfs"
+        );
+      },
+      frames: [
+        { eventType: 1, backend: vanishState.storageBackends[0], pool: vanishState.storagePools[0] },
+        { eventType: 1 },
+      ],
+    });
+    await mountPhase5Mocks(browser, vanishState);
+    await app.open("/");
+    await screen.getByRole("button", /^Storage/).tap();
+    await screen.getByTestId("storage-tab-backends").tap();
+
+    await screen.getByTestId("set-default-pool-nfs-nas").tap();
+    await modal.waitFor();
+    releaseVanish();
+    await expect(screen.getByTestId("storage-pool-card-nfs-nas")).toHaveCount(0);
+    await expect(modal.getByTestId("set-default-modal-error")).toContainText("no longer present");
+    await expect(modal.getByTestId("confirm-set-default-btn")).toBeDisabled();
+    expect(vanishState.setDefaultStoragePoolCalls).toHaveLength(0);
+
+    const recState = createPhase5State();
+    recState.keepDefaultPoolReconciling = true;
+    recState.storagePools.push(
+      {
+        name: "nfs-nas",
+        csiDriver: "nfs.csi.k8s.io",
+        totalBytes: "549755813888",
+        usedBytes: "0",
+        defaultPool: false,
+        supportsRwx: true,
+        backendId: "csi-driver-nfs",
+        boundPvcCount: 0,
+        reclaimPolicy: "Retain",
+        volumeBindingMode: "Immediate",
+        parameters: {},
+        draining: false,
+      },
+      {
+        name: "nfs-other",
+        csiDriver: "nfs.csi.k8s.io",
+        totalBytes: "549755813888",
+        usedBytes: "0",
+        defaultPool: false,
+        supportsRwx: true,
+        backendId: "csi-driver-nfs",
+        boundPvcCount: 0,
+        reclaimPolicy: "Retain",
+        volumeBindingMode: "Immediate",
+        parameters: {},
+        draining: false,
+      }
+    );
+    await mountPhase5Mocks(browser, recState);
+    await app.open("/");
+    await screen.getByRole("button", /^Storage/).tap();
+    await screen.getByTestId("storage-tab-backends").tap();
+
+    await screen.getByTestId("set-default-pool-nfs-nas").tap();
+    await modal.waitFor();
+    await modal.getByTestId("confirm-set-default-btn").tap();
+    await modal.waitFor({ state: "hidden" });
+    await expect(screen.getByTestId("pool-reconciling-nfs-nas")).toBeVisible();
+    await expect(screen.getByTestId("set-default-pool-nfs-other")).toBeDisabled();
+  });
+
+  test("guards New Volume against deleted pool without local-path fallback and handles WatchStorageBackends reconnect, DELETE, and empty SNAPSHOT", async ({
+    app,
+    screen,
+    browser,
+  }) => {
+    const delVolState = createPhase5State();
+    delVolState.storagePools.push({
+      name: "nfs-nas",
+      csiDriver: "nfs.csi.k8s.io",
+      totalBytes: "549755813888",
+      usedBytes: "0",
+      defaultPool: false,
+      supportsRwx: true,
+      backendId: "csi-driver-nfs",
+      boundPvcCount: 0,
+      reclaimPolicy: "Retain",
+      volumeBindingMode: "Immediate",
+      parameters: {},
+      draining: false,
+    });
+    let releasePoolDelete!: () => void;
+    const poolDeleteGate = new Promise<void>((resolve) => {
+      releasePoolDelete = resolve;
+    });
+    delVolState.watchStorageBackendsScriptQueue.push({
+      beforeFulfill: () => poolDeleteGate,
+      mutateState: () => {
+        delVolState.storagePools = delVolState.storagePools.filter((p) => p.name !== "nfs-nas");
+      },
+      frames: [{ eventType: 3, deletedPoolName: "nfs-nas" }],
+    });
+    await mountPhase5Mocks(browser, delVolState);
+    await app.open("/");
+
+    await screen.getByRole("button", /^Storage/).tap();
+    await screen.getByRole("button", "New Volume").tap();
+    const volDrawer = screen.getByTestId("create-volume-drawer");
+    await volDrawer.waitFor();
+    await volDrawer.getByLabel("Storage Pool").selectOption({ value: "nfs-nas" });
+
+    releasePoolDelete();
+    await expect(volDrawer.getByTestId("vol-pool-error")).toContainText("nfs-nas is unavailable");
+    await volDrawer.getByLabel("Volume Name").fill("vol-deleted-pool");
+    await volDrawer.getByLabel("Volume Name").blur();
+    expect(delVolState.validateCalls).toBe(0);
+    await expect(volDrawer.getByRole("button", "Create Volume")).toBeDisabled();
+
+    await screen.getByTestId("tx-mode-toggle").tap();
+    await expect(volDrawer.getByRole("button", "Stage to Draft Cart")).toBeDisabled();
+    expect(delVolState.commitCalls).toBe(0);
+
+    await volDrawer.getByLabel("Storage Pool").selectOption({ value: "local-path" });
+    await expect(volDrawer.getByTestId("vol-pool-error")).toHaveCount(0);
+    await volDrawer.getByRole("button", "Stage to Draft Cart").tap();
+    await screen.getByTestId("draft-cart-drawer").waitFor();
+    await screen.getByTestId("draft-validate-btn").tap();
+    await screen.getByTestId("draft-validation-status").waitFor();
+    await screen.getByTestId("draft-commit-btn").tap();
+    await screen.getByTestId("draft-cart-drawer").waitFor({ state: "hidden" });
+    const stagedVolSpec = (
+      (delVolState.lastCommitPayload?.operations as Array<Record<string, unknown>>)?.[0]
+        ?.spec as Record<string, unknown>
+    ) ?? {};
+    expect(stagedVolSpec.pool_name).toBe("local-path");
+
+    const reconState = createPhase5State();
+    reconState.keepDefaultPoolReconciling = true;
+    reconState.storagePools.push(
+      {
+        name: "nfs-nas",
+        csiDriver: "nfs.csi.k8s.io",
+        totalBytes: "549755813888",
+        usedBytes: "0",
+        defaultPool: false,
+        supportsRwx: true,
+        backendId: "csi-driver-nfs",
+        boundPvcCount: 0,
+        reclaimPolicy: "Retain",
+        volumeBindingMode: "Immediate",
+        parameters: {},
+        draining: false,
+      },
+      {
+        name: "nfs-empty",
+        csiDriver: "nfs.csi.k8s.io",
+        totalBytes: "549755813888",
+        usedBytes: "0",
+        defaultPool: false,
+        supportsRwx: true,
+        backendId: "csi-driver-nfs",
+        boundPvcCount: 0,
+        reclaimPolicy: "Delete",
+        volumeBindingMode: "Immediate",
+        parameters: {},
+        draining: false,
+      }
+    );
+    let reconStreamCount = 0;
+    let releaseStream1!: () => void;
+    const stream1Gate = new Promise<void>((resolve) => {
+      releaseStream1 = resolve;
+    });
+    let releaseStream2!: () => void;
+    const stream2Gate = new Promise<void>((resolve) => {
+      releaseStream2 = resolve;
+    });
+    reconState.watchStorageBackendsScriptQueue.push(
+      {
+        beforeFulfill: () => stream1Gate,
+        mutateState: () => {
+          reconStreamCount += 1;
+          reconState.storagePools[2].boundPvcCount = 5;
+        },
+        frames: [
+          {
+            eventType: 2,
+            pool: { ...reconState.storagePools[2], boundPvcCount: 5 },
+          },
+        ],
+      },
+      {
+        beforeFulfill: () => stream2Gate,
+        mutateState: () => {
+          reconStreamCount += 1;
+          reconState.storagePools = [];
+          reconState.storageBackends = [];
+        },
+        frames: [{ eventType: 3, deletedPoolName: "nfs-empty" }, { eventType: 1 }],
+      }
+    );
+    await mountPhase5Mocks(browser, reconState);
+    await app.open("/");
+    await screen.getByRole("button", /^Storage/).tap();
+    await screen.getByTestId("storage-tab-backends").tap();
+    await expect(screen.getByTestId("storage-pool-capacity-nfs-empty")).toBeVisible();
+
+    releaseStream1();
+    await expect(screen.getByTestId("storage-pool-capacity-nfs-empty")).toContainText("5 PVCs");
+    await screen.getByTestId("set-default-pool-nfs-nas").tap();
+    const defModal = screen.getByTestId("set-default-confirm-modal");
+    await defModal.waitFor();
+    await defModal.getByTestId("confirm-set-default-btn").tap();
+    await defModal.waitFor({ state: "hidden" });
+    await expect(screen.getByTestId("pool-reconciling-nfs-nas")).toBeVisible();
+
+    releaseStream2();
+    await screen.getByText("No CSI backend telemetry available yet.").waitFor({ timeout: 8000 });
+    expect(reconStreamCount).toBeGreaterThanOrEqual(2);
+    await expect(screen.getByTestId("storage-pool-card-nfs-empty")).toHaveCount(0);
+    await expect(screen.getByTestId("storage-pool-card-local-path")).toHaveCount(0);
+    await expect(screen.getByTestId("csi-backend-card-local-path")).toHaveCount(0);
+    await expect(screen.getByTestId("pool-reconciling-nfs-nas")).toHaveCount(0);
+    await expect(screen.getByText("No CSI backend telemetry available yet.")).toBeVisible();
+
+    await screen.getByRole("button", "New Volume").tap();
+    await volDrawer.waitFor();
+    await expect(volDrawer.getByTestId("vol-pool-error")).toContainText(
+      "No active storage pools"
+    );
+    await expect(volDrawer.getByRole("button", "Create Volume")).toBeDisabled();
+    const valBeforeEmptyBlur = reconState.validateCalls;
+    await volDrawer.getByLabel("Volume Name").fill("vol-when-no-pools");
+    await volDrawer.getByLabel("Volume Name").blur();
+    expect(reconState.validateCalls).toBe(valBeforeEmptyBlur);
   });
 });

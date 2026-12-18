@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
+import { Code, ConnectError } from "@connectrpc/connect";
 import { create } from "@bufbuild/protobuf";
 import { ShieldAlert, X } from "lucide-react";
 import type { Node } from "@ark/proto/ark/v1/node_pb";
@@ -55,20 +56,133 @@ export interface StorageBackendDrawerProps {
   onClose: () => void;
 }
 
+const STORAGE_ERROR_ALLOWLIST: Array<[RegExp, string]> = [
+  [/POOL_NAME_HAS_ORPHAN_PVCS/i, "POOL_NAME_HAS_ORPHAN_PVCS: orphaned PVCs still reference this pool name."],
+  [/POOL_QUIESCENCE_VERIFICATION_UNSUPPORTED/i, "POOL_QUIESCENCE_VERIFICATION_UNSUPPORTED: cluster API server quiescence metrics unavailable."],
+  [/APISERVER_PVC_WRITE_INDETERMINATE/i, "APISERVER_PVC_WRITE_INDETERMINATE: indeterminate PVC writes detected during fence check."],
+  [/APISERVER_INFLIGHT/i, "APISERVER_INFLIGHT: PVC operations are still in flight on the API server."],
+  [/PROTECTED_SYSTEM_POOL/i, "PROTECTED_SYSTEM_POOL: system-protected storage pool cannot be modified or deleted."],
+  [/CANNOT_DELETE_DEFAULT_POOL/i, "CANNOT_DELETE_DEFAULT_POOL: switch the default storage pool before deleting this pool."],
+  [/POOL_HAS_ACTIVE_PVCS/i, "POOL_HAS_ACTIVE_PVCS: pool still has active or terminating PVCs."],
+  [/BACKEND_HAS_ACTIVE_POOLS/i, "BACKEND_HAS_ACTIVE_POOLS: remove pools using this backend before disabling it."],
+  [/BACKEND_HAS_ACTIVE_PVCS/i, "BACKEND_HAS_ACTIVE_PVCS: active PVCs prevent disabling this backend."],
+  [/BACKEND_IN_USE/i, "BACKEND_IN_USE: storage backend is still in use."],
+  [/POOL_ALREADY_EXISTS/i, "POOL_ALREADY_EXISTS: a storage pool with this name already exists."],
+  [/POOL_TOMBSTONED/i, "POOL_TOMBSTONED: retired storage pool name cannot be reused."],
+  [/BACKEND_NOT_READY/i, "BACKEND_NOT_READY: target storage backend is not Ready."],
+  [/NFS_ENDPOINT_BLOCKED/i, "NFS_ENDPOINT_BLOCKED: NFS server endpoint is blocked by cluster SSRF policy."],
+  [/SSRF_BLOCKED/i, "SSRF_BLOCKED: storage endpoint targets a blocked or cluster-internal address."],
+  [/INVALID_MOUNT_OPTION/i, "INVALID_MOUNT_OPTION: one or more NFS mount options are unsupported."],
+  [/INVALID_LOCAL_PATH/i, "INVALID_LOCAL_PATH: local path must be an absolute path under /var/lib/ or /var/mnt/."],
+  [/FORBIDDEN_SYSTEM_PATH/i, "FORBIDDEN_SYSTEM_PATH: path is reserved for Talos or Kubernetes system state."],
+  [/BOUND_PATH_LOCKED/i, "BOUND_PATH_LOCKED: bound PVCs prevent removing an active local path."],
+  [/POOL_DRAINING/i, "POOL_DRAINING: pool is draining and cannot accept changes."],
+  [/UNAUTHENTICATED/i, "UNAUTHENTICATED: operator session expired; sign in again."],
+  [/PERMISSION_DENIED/i, "PERMISSION_DENIED: you do not have permission for this storage operation."],
+  [/UNIMPLEMENTED/i, "UNIMPLEMENTED: storage admin API unavailable on current control plane."],
+  [/Storage admin API unavailable/i, "Storage admin API unavailable on current control plane."],
+];
+
+const STORAGE_STATUS_ALLOWLIST: Array<[RegExp, string]> = [
+  [/^Active$/i, "Active"],
+  [/^Ready$/i, "Ready"],
+  [/^Standby$/i, "Standby"],
+  [/^Activating$/i, "Activating"],
+  [/^Activating CSI controller$/i, "Activating CSI controller"],
+  [/^Suspending$/i, "Suspending"],
+  [/^Suspending CSI controller$/i, "Suspending CSI controller"],
+  [/^Degraded$/i, "Degraded"],
+  [/^CSI controller degraded$/i, "CSI controller degraded"],
+  [/^Waiting for CSI pods$/i, "Waiting for CSI pods"],
+  [/^Waiting for Flux reconciliation$/i, "Waiting for Flux reconciliation"],
+  [/^Awaiting driver$/i, "Awaiting driver"],
+  [/^OSD unavailable$/i, "OSD unavailable"],
+];
+
+const NFS_BOOLEAN_MOUNT_OPTIONS = new Set([
+  "hard",
+  "soft",
+  "noatime",
+  "nodiratime",
+  "relatime",
+  "nolock",
+  "noresvport",
+  "tcp",
+  "rw",
+  "ro",
+]);
+
+const NFS_VERSION_VALUES = new Set(["3", "4", "4.0", "4.1", "4.2"]);
+const NFS_LOOKUPCACHE_VALUES = new Set(["all", "positive", "none"]);
+const NFS_SEC_VALUES = new Set(["sys", "krb5", "krb5i", "krb5p"]);
+
+function safeDefaultBackendStatus(status?: StorageBackendStatus): string {
+  switch (status) {
+    case StorageBackendStatus.READY:
+      return "CSI backend active";
+    case StorageBackendStatus.ACTIVATING:
+      return "Activating CSI controller";
+    case StorageBackendStatus.SUSPENDING:
+      return "Suspending CSI controller";
+    case StorageBackendStatus.DEGRADED:
+      return "CSI backend degraded";
+    case StorageBackendStatus.STANDBY:
+      return "CSI backend standby";
+    default:
+      return "Status unavailable";
+  }
+}
+
 export function formatSafeStorageError(err: unknown, fallback: string): string {
-  const raw = err instanceof Error ? err.message : typeof err === "string" ? err : fallback;
-  const cleaned = (raw || fallback)
-    .replace(/\bBearer\s+[A-Za-z0-9\-._~+/]+=*/gi, "Bearer [redacted]")
-    .replace(/\b[a-z][a-z0-9+.-]*:\/\/\S+/gi, "[redacted-url]")
-    .replace(/\S+:\S+@\S+/g, "[redacted-credentials]")
-    .replace(/\?[^\s)]+/g, "?[redacted]")
-    .replace(
-      /(?:chap_?password|password|passwd|secret|token|apikey|api_key)\s*[:=]\s*[^\s,;)]+/gi,
-      "[redacted-secret]"
-    )
-    .trim();
-  if (!cleaned) return fallback;
-  return cleaned.length > 220 ? `${cleaned.slice(0, 217)}...` : cleaned;
+  const raw = err instanceof Error ? err.message : typeof err === "string" ? err : "";
+  for (const [pattern, msg] of STORAGE_ERROR_ALLOWLIST) {
+    if (pattern.test(raw)) {
+      return msg;
+    }
+  }
+  if (err instanceof ConnectError) {
+    switch (err.code) {
+      case Code.Unimplemented:
+        return "Storage admin API unavailable on current control plane.";
+      case Code.Unauthenticated:
+        return "UNAUTHENTICATED: operator session expired; sign in again.";
+      case Code.PermissionDenied:
+        return "PERMISSION_DENIED: you do not have permission for this storage operation.";
+      case Code.AlreadyExists:
+        return "Storage pool already exists.";
+      case Code.NotFound:
+        return "Requested storage pool or backend was not found.";
+      case Code.Unavailable:
+        return "Storage backend or cluster API is temporarily unavailable.";
+      case Code.DeadlineExceeded:
+        return "Storage operation timed out while waiting for cluster state.";
+      default:
+        return fallback;
+    }
+  }
+  return fallback;
+}
+
+export function formatSafeStorageStatus(raw: string, status?: StorageBackendStatus): string {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return "";
+  }
+  for (const [pattern, msg] of STORAGE_ERROR_ALLOWLIST) {
+    if (pattern.test(trimmed)) {
+      return msg;
+    }
+  }
+  for (const [pattern, msg] of STORAGE_STATUS_ALLOWLIST) {
+    if (pattern.test(trimmed)) {
+      return msg;
+    }
+  }
+  const podCountMatch = /^(\d+)\/(\d+)\s+CSI pods ready$/i.exec(trimmed);
+  if (podCountMatch) {
+    return `${podCountMatch[1]}/${podCountMatch[2]} CSI pods ready`;
+  }
+  return safeDefaultBackendStatus(status);
 }
 
 export function normalizeLocalPath(raw: string): string {
@@ -90,8 +204,8 @@ export function validateLocalPath(raw: string): string | null {
   if (!trimmed.startsWith("/")) {
     return "Local path must be an absolute path.";
   }
-  if (trimmed.split("/").some((seg) => seg === "..")) {
-    return "Local path cannot contain '..' traversal segments.";
+  if (trimmed.split("/").some((seg) => seg === "." || seg === "..")) {
+    return "Local path cannot contain '.' or '..' traversal segments.";
   }
   const normalized = normalizeLocalPath(trimmed);
   for (const forbidden of FORBIDDEN_SYSTEM_PREFIXES) {
@@ -102,7 +216,7 @@ export function validateLocalPath(raw: string): string | null {
   if (!normalized.startsWith("/var/lib/") && !normalized.startsWith("/var/mnt/")) {
     return "Local path must live under /var/lib/... or /var/mnt/...";
   }
-  if (normalized === "/var/lib" || normalized === "/var/mnt") {
+  if (normalized.split("/").filter(Boolean).length < 3) {
     return "Specify a dedicated subdirectory under /var/lib/ or /var/mnt/.";
   }
   return null;
@@ -119,10 +233,109 @@ export function validateNfsExportPath(raw: string): string | null {
   if (!trimmed.startsWith("/")) {
     return "NFS export path must start with '/'.";
   }
-  if (trimmed.split("/").some((seg) => seg === "..")) {
-    return "NFS export path cannot contain '..' segments.";
+  if (trimmed.split("/").some((seg) => seg === "." || seg === "..")) {
+    return "NFS export path cannot contain '.' or '..' segments.";
   }
   return null;
+}
+
+export function validateNfsMountOptions(raw: string): { options: string[]; error: string | null } {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { options: [], error: null };
+  }
+  const parts = trimmed.split(",");
+  const options: string[] = [];
+  const seenKeys = new Set<string>();
+  for (const part of parts) {
+    const token = part.trim();
+    if (!token) {
+      return { options: [], error: "NFS mount options cannot contain empty entries." };
+    }
+    if (/\s/.test(token)) {
+      return { options: [], error: "NFS mount options cannot contain whitespace." };
+    }
+    const eqIdx = token.indexOf("=");
+    if (eqIdx === -1) {
+      if (!NFS_BOOLEAN_MOUNT_OPTIONS.has(token)) {
+        return { options: [], error: `Unsupported NFS mount option '${token}'.` };
+      }
+      if (seenKeys.has(token)) {
+        return { options: [], error: `Duplicate NFS mount option '${token}'.` };
+      }
+      seenKeys.add(token);
+      options.push(token);
+      continue;
+    }
+    const key = token.slice(0, eqIdx);
+    const val = token.slice(eqIdx + 1);
+    let keyGroup = key;
+    let valid = false;
+    switch (key) {
+      case "nfsvers":
+      case "vers":
+        keyGroup = "nfsvers";
+        valid = NFS_VERSION_VALUES.has(val);
+        break;
+      case "proto":
+        valid = val === "tcp";
+        break;
+      case "rsize":
+      case "wsize": {
+        if (/^\d+$/.test(val)) {
+          const num = Number.parseInt(val, 10);
+          valid = num >= 4096 && num <= 1048576;
+        }
+        break;
+      }
+      case "timeo": {
+        if (/^\d+$/.test(val)) {
+          const num = Number.parseInt(val, 10);
+          valid = num >= 1 && num <= 6000;
+        }
+        break;
+      }
+      case "retrans": {
+        if (/^\d+$/.test(val)) {
+          const num = Number.parseInt(val, 10);
+          valid = num >= 1 && num <= 100;
+        }
+        break;
+      }
+      case "actimeo": {
+        if (/^\d+$/.test(val)) {
+          const num = Number.parseInt(val, 10);
+          valid = num >= 0 && num <= 3600;
+        }
+        break;
+      }
+      case "nconnect": {
+        if (/^\d+$/.test(val)) {
+          const num = Number.parseInt(val, 10);
+          valid = num >= 1 && num <= 16;
+        }
+        break;
+      }
+      case "lookupcache":
+        valid = NFS_LOOKUPCACHE_VALUES.has(val);
+        break;
+      case "sec":
+        valid = NFS_SEC_VALUES.has(val);
+        break;
+      default:
+        valid = false;
+        break;
+    }
+    if (!valid) {
+      return { options: [], error: `Unsupported NFS mount option '${token}'.` };
+    }
+    if (seenKeys.has(keyGroup)) {
+      return { options: [], error: `Duplicate NFS mount option '${key}'.` };
+    }
+    seenKeys.add(keyGroup);
+    options.push(token);
+  }
+  return { options, error: null };
 }
 
 function backendLabel(kind: StorageBackendKind): string {
@@ -210,6 +423,11 @@ export function StorageBackendDrawer({
   const submitSeqRef = useRef(0);
   const rowSeqRef = useRef(1);
   const chapPasswordRef = useRef<HTMLInputElement | null>(null);
+  const iscsiConfigYamlRef = useRef<HTMLTextAreaElement | null>(null);
+  const initialEditLocalPairsRef = useRef<Set<string>>(new Set());
+  const initialEditNfsRef = useRef<{ server: string; share: string; mountOptions: string } | null>(
+    null
+  );
 
   const nextRowId = () => {
     const id = rowSeqRef.current;
@@ -231,7 +449,6 @@ export function StorageBackendDrawer({
   const [iscsiIqn, setIscsiIqn] = useState("iqn.2026-12.lab:storage");
   const [iscsiFsType, setIscsiFsType] = useState("ext4");
   const [iscsiChapUser, setIscsiChapUser] = useState("");
-  const [iscsiConfigYaml, setIscsiConfigYaml] = useState("");
 
   const [localRows, setLocalRows] = useState<LocalPathRow[]>(() =>
     buildInitialLocalRows(mode, editPool, backends, nodes, nextRowId)
@@ -251,6 +468,9 @@ export function StorageBackendDrawer({
     if (chapPasswordRef.current) {
       chapPasswordRef.current.value = "";
     }
+    if (iscsiConfigYamlRef.current) {
+      iscsiConfigYamlRef.current.value = "";
+    }
   };
 
   useEffect(() => {
@@ -268,6 +488,8 @@ export function StorageBackendDrawer({
       clearSensitiveInputs();
       submitSeqRef.current += 1;
       submittingRef.current = false;
+      initialEditLocalPairsRef.current = new Set();
+      initialEditNfsRef.current = null;
       setSubmitting(false);
       setFormError(null);
       return;
@@ -281,21 +503,35 @@ export function StorageBackendDrawer({
 
     if (mode === "edit" && editPool) {
       const inferred = inferKindFromPool(editPool, backends);
+      const localBackend = backends.find((b) => b.kind === StorageBackendKind.LOCAL_PATH);
+      const baselinePairs = new Set<string>();
+      for (const entry of localBackend?.localPathMap ?? []) {
+        const nodeKey = entry.node || DEFAULT_NON_LISTED_NODE;
+        for (const p of entry.paths) {
+          baselinePairs.add(`${nodeKey}::${normalizeLocalPath(p)}`);
+        }
+      }
+      initialEditLocalPairsRef.current = baselinePairs;
+      const initOpts =
+        editPool.parameters?.mountOptions ?? editPool.parameters?.mount_options ?? "nfsvers=4.1,hard";
+      initialEditNfsRef.current = {
+        server: (editPool.parameters?.server ?? "").trim(),
+        share: (editPool.parameters?.share ?? "").trim(),
+        mountOptions: initOpts.trim(),
+      };
       setBackendKind(inferred);
       setPoolName(editPool.name);
       setReclaimPolicy(editPool.reclaimPolicy === "Delete" ? "Delete" : "Retain");
       setSetDefault(editPool.defaultPool);
       setNfsServer(editPool.parameters?.server ?? "");
       setNfsShare(editPool.parameters?.share ?? "");
-      setNfsOptions(
-        editPool.parameters?.mountOptions ??
-          editPool.parameters?.mount_options ??
-          "nfsvers=4.1,hard"
-      );
+      setNfsOptions(initOpts);
       setLocalRows(buildInitialLocalRows("edit", editPool, backends, nodes, nextRowId));
       return;
     }
 
+    initialEditLocalPairsRef.current = new Set();
+    initialEditNfsRef.current = null;
     const kind =
       initialBackendKind === StorageBackendKind.UNSPECIFIED
         ? StorageBackendKind.NFS
@@ -314,7 +550,6 @@ export function StorageBackendDrawer({
     setIscsiIqn("iqn.2026-12.lab:storage");
     setIscsiFsType("ext4");
     setIscsiChapUser("");
-    setIscsiConfigYaml("");
     setLocalRows(buildInitialLocalRows("create", null, backends, nodes, nextRowId));
     setLonghornReplicas(singleNodeCluster ? "1" : "3");
     setLonghornMigratable(true);
@@ -344,8 +579,32 @@ export function StorageBackendDrawer({
     mode === "create" && targetBackend?.status === StorageBackendStatus.STANDBY;
   const trimmedPoolName = poolName.trim();
 
+  const liveEditPool =
+    mode === "edit" && editPool
+      ? pools.find((p) => p.name === editPool.name) ?? null
+      : null;
+  const liveLocalBackend = backends.find((b) => b.kind === StorageBackendKind.LOCAL_PATH);
+  const editHasLiveBoundPvcs =
+    mode === "edit" &&
+    ((liveEditPool?.boundPvcCount ?? editPool?.boundPvcCount ?? 0) > 0 ||
+      (liveLocalBackend?.boundPvcCount ?? 0) > 0);
+  const liveServerLocalPairs = new Set<string>();
+  for (const entry of liveLocalBackend?.localPathMap ?? []) {
+    const nodeKey = entry.node || DEFAULT_NON_LISTED_NODE;
+    for (const p of entry.paths) {
+      liveServerLocalPairs.add(`${nodeKey}::${normalizeLocalPath(p)}`);
+    }
+  }
+  const isRowLocked = (row: LocalPathRow): boolean => {
+    if (row.locked) return true;
+    if (!editHasLiveBoundPvcs) return false;
+    const key = `${row.node.trim() || DEFAULT_NON_LISTED_NODE}::${normalizeLocalPath(row.path)}`;
+    return liveServerLocalPairs.has(key);
+  };
+
   const handleKindChange = (nextKind: StorageBackendKind) => {
     clearSensitiveInputs();
+    setIscsiChapUser("");
     setFormError(null);
     setBackendKind(nextKind);
     if (mode === "create") {
@@ -365,7 +624,7 @@ export function StorageBackendDrawer({
     setFormError(null);
     setLocalRows((prev) => {
       const target = prev.find((r) => r.rowId === rowId);
-      if (target?.locked) return prev;
+      if (target && isRowLocked(target)) return prev;
       if (prev.length <= 1) return prev;
       return prev.filter((r) => r.rowId !== rowId);
     });
@@ -458,14 +717,15 @@ export function StorageBackendDrawer({
         setFormError(shareErr);
         return;
       }
-      const mountOptions = nfsOptions
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean);
+      const optsCheck = validateNfsMountOptions(nfsOptions);
+      if (optsCheck.error) {
+        setFormError(optsCheck.error);
+        return;
+      }
       nfsPayload = {
         server: serverTrimmed,
         share: nfsShare.trim(),
-        mountOptions,
+        mountOptions: optsCheck.options,
       };
     } else if (backendKind === StorageBackendKind.LOCAL_PATH) {
       const built = buildLocalPathEntries();
@@ -509,7 +769,91 @@ export function StorageBackendDrawer({
     }
 
     let submittedChapPassword = chapPasswordRef.current?.value ?? "";
+    let submittedDriverConfigYaml = iscsiConfigYamlRef.current?.value ?? "";
     clearSensitiveInputs();
+
+    if (mode === "edit" && editPool) {
+      const latestState = useClusterStore.getState();
+      const latestPool = latestState.storagePools.find((p) => p.name === editPool.name);
+      if (!latestPool) {
+        setFormError(`Storage pool '${editPool.name}' no longer exists; close and reopen to refresh.`);
+        submittedChapPassword = "";
+        submittedDriverConfigYaml = "";
+        return;
+      }
+      if (latestPool.draining) {
+        setFormError(`Storage pool '${editPool.name}' is draining and cannot be edited.`);
+        submittedChapPassword = "";
+        submittedDriverConfigYaml = "";
+        return;
+      }
+      if (backendKind === StorageBackendKind.LOCAL_PATH && localPathPayload) {
+        const latestLocalBackend = latestState.storageBackends.find(
+          (b) => b.kind === StorageBackendKind.LOCAL_PATH
+        );
+        const latestServerPairs = new Set<string>();
+        for (const entry of latestLocalBackend?.localPathMap ?? []) {
+          const nodeKey = entry.node || DEFAULT_NON_LISTED_NODE;
+          for (const p of entry.paths) {
+            latestServerPairs.add(`${nodeKey}::${normalizeLocalPath(p)}`);
+          }
+        }
+        const baselinePairs = initialEditLocalPairsRef.current;
+        const pairsDrifted =
+          latestServerPairs.size !== baselinePairs.size ||
+          Array.from(baselinePairs).some((k) => !latestServerPairs.has(k));
+        if (pairsDrifted) {
+          setFormError(
+            "Node local paths changed on the cluster while editing; close and reopen Edit Paths."
+          );
+          submittedChapPassword = "";
+          submittedDriverConfigYaml = "";
+          return;
+        }
+        const latestBoundCount =
+          (latestPool.boundPvcCount ?? 0) > 0 || (latestLocalBackend?.boundPvcCount ?? 0) > 0;
+        if (latestBoundCount) {
+          const submittedPairs = new Set<string>();
+          for (const entry of localPathPayload.nodePathMap) {
+            const nodeKey = entry.node || DEFAULT_NON_LISTED_NODE;
+            for (const p of entry.paths) {
+              submittedPairs.add(`${nodeKey}::${normalizeLocalPath(p)}`);
+            }
+          }
+          const removedLockedPath = Array.from(latestServerPairs).some((k) => !submittedPairs.has(k));
+          if (removedLockedPath) {
+            setFormError(
+              "Bound PVCs appeared on this pool; active local paths cannot be removed. Reopen Edit Paths to refresh."
+            );
+            submittedChapPassword = "";
+            submittedDriverConfigYaml = "";
+            return;
+          }
+        }
+      } else if (backendKind === StorageBackendKind.NFS && initialEditNfsRef.current) {
+        const latestOpts =
+          latestPool.parameters?.mountOptions ??
+          latestPool.parameters?.mount_options ??
+          "nfsvers=4.1,hard";
+        const latestNfs = {
+          server: (latestPool.parameters?.server ?? "").trim(),
+          share: (latestPool.parameters?.share ?? "").trim(),
+          mountOptions: latestOpts.trim(),
+        };
+        if (
+          latestNfs.server !== initialEditNfsRef.current.server ||
+          latestNfs.share !== initialEditNfsRef.current.share ||
+          latestNfs.mountOptions !== initialEditNfsRef.current.mountOptions
+        ) {
+          setFormError(
+            "NFS pool configuration changed on the cluster while editing; close and reopen Edit."
+          );
+          submittedChapPassword = "";
+          submittedDriverConfigYaml = "";
+          return;
+        }
+      }
+    }
 
     if (backendKind === StorageBackendKind.ISCSI) {
       iscsiPayload = {
@@ -519,7 +863,7 @@ export function StorageBackendDrawer({
         fsType: iscsiFsType,
         chapUsername: iscsiChapUser.trim(),
         chapPassword: submittedChapPassword,
-        driverConfigYaml: iscsiConfigYaml,
+        driverConfigYaml: submittedDriverConfigYaml,
       };
     }
 
@@ -578,6 +922,7 @@ export function StorageBackendDrawer({
       setFormError(formatSafeStorageError(err, "Storage pool operation failed."));
     } finally {
       submittedChapPassword = "";
+      submittedDriverConfigYaml = "";
       if (isCurrent()) {
         submittingRef.current = false;
         setSubmitting(false);
@@ -875,10 +1220,9 @@ export function StorageBackendDrawer({
                   Driver Config YAML (Optional)
                 </label>
                 <textarea
+                  ref={iscsiConfigYamlRef}
                   id="storage-iscsi-config"
                   data-testid="storage-iscsi-config-textarea"
-                  value={iscsiConfigYaml}
-                  onChange={(e) => setIscsiConfigYaml(e.target.value)}
                   placeholder="driver: freenas-iscsi"
                   className="mono-telemetry min-h-[54px] w-full rounded-[4px] border border-[#3f3f46] bg-[#09090b] p-2 text-[12px] text-[#fafafa]"
                 />
@@ -901,7 +1245,9 @@ export function StorageBackendDrawer({
                   + Add Path
                 </button>
               </div>
-              {localRows.map((row, idx) => (
+              {localRows.map((row, idx) => {
+                const locked = isRowLocked(row);
+                return (
                 <div
                   key={row.rowId}
                   data-testid={`local-path-row-${idx}`}
@@ -911,7 +1257,7 @@ export function StorageBackendDrawer({
                     <select
                       aria-label={`Node for path ${idx + 1}`}
                       data-testid={`local-path-node-${idx}`}
-                      disabled={row.locked}
+                      disabled={locked}
                       value={row.node}
                       onChange={(e) => {
                         const val = e.target.value;
@@ -928,9 +1274,9 @@ export function StorageBackendDrawer({
                       ))}
                     </select>
                     <span
-                      tabIndex={row.locked ? 0 : undefined}
+                      tabIndex={locked ? 0 : undefined}
                       title={
-                        row.locked
+                        locked
                           ? "Bound PVCs prevent removing an active path"
                           : "Remove path entry"
                       }
@@ -938,7 +1284,7 @@ export function StorageBackendDrawer({
                       <button
                         type="button"
                         data-testid={`remove-local-path-${idx}`}
-                        disabled={row.locked || localRows.length <= 1}
+                        disabled={locked || localRows.length <= 1}
                         onClick={() => handleRemoveLocalRow(row.rowId)}
                         className="h-[30px] rounded-[4px] border border-[#27272a] bg-[#18181b] px-2 text-[11px] text-[#a1a1aa] hover:border-[#f43f5e]/50 hover:text-[#f43f5e] disabled:cursor-not-allowed disabled:opacity-45"
                       >
@@ -951,8 +1297,8 @@ export function StorageBackendDrawer({
                     data-testid={`local-path-input-${idx}`}
                     type="text"
                     required
-                    readOnly={row.locked}
-                    disabled={row.locked}
+                    readOnly={locked}
+                    disabled={locked}
                     value={row.path}
                     onChange={(e) => {
                       const val = e.target.value;
@@ -964,7 +1310,8 @@ export function StorageBackendDrawer({
                     className="mono-telemetry h-[32px] w-full rounded-[4px] border border-[#3f3f46] bg-[#18181b] px-2 text-[12px] text-[#fafafa] disabled:opacity-60"
                   />
                 </div>
-              ))}
+                );
+              })}
             </div>
           ) : null}
 

@@ -457,10 +457,7 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
       storageBackendsLoaded = false;
       storageBackendsError = "Storage admin API unavailable on current control plane";
     } else {
-      storageBackendsError =
-        backendsRes.reason instanceof Error
-          ? backendsRes.reason.message
-          : "Failed to load storage backends";
+      storageBackendsError = "Failed to load storage backends";
     }
     const volumes =
       volumesRes.status === "fulfilled" ? volumesRes.value.volumes : get().volumes;
@@ -478,9 +475,11 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
     const plugins =
       pluginsRes.status === "fulfilled" ? pluginsRes.value.plugins : get().plugins;
     const curReconciling = get().reconcilingDefaultPool;
+    const reconcilingTarget = curReconciling
+      ? storagePools.find((p) => p.name === curReconciling)
+      : undefined;
     const reconcilingDefaultPool =
-      curReconciling &&
-      storagePools.some((p) => p.name === curReconciling && p.defaultPool)
+      curReconciling && (!reconcilingTarget || reconcilingTarget.defaultPool)
         ? null
         : curReconciling;
 
@@ -740,14 +739,15 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
         }
         const startEpoch = get().sessionEpoch;
         try {
-          let pendingBackends: StorageBackend[] | null = [];
-          let pendingPools: StoragePool[] | null = [];
-          const flushPendingSnapshot = () => {
+          let pendingBackends: StorageBackend[] | null = null;
+          let pendingPools: StoragePool[] | null = null;
+          let sawSnapshotFrame = false;
+          const flushPendingSnapshot = (replaceEmpty: boolean) => {
             if (pendingBackends === null && pendingPools === null) {
               return;
             }
-            const nextBackends = pendingBackends;
-            const nextPools = pendingPools;
+            const nextBackends = pendingBackends ?? [];
+            const nextPools = pendingPools ?? [];
             pendingBackends = null;
             pendingPools = null;
             set((state) => {
@@ -758,18 +758,18 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
                 storageBackendsLoaded: true,
                 storageBackendsError: null,
               };
-              if (nextBackends && nextBackends.length > 0) {
+              if (nextBackends.length > 0 || replaceEmpty) {
                 updates.storageBackends = nextBackends;
               }
-              if (nextPools && nextPools.length > 0) {
+              if (nextPools.length > 0 || replaceEmpty) {
                 updates.storagePools = nextPools;
-                if (
-                  state.reconcilingDefaultPool &&
-                  nextPools.some(
-                    (p) => p.name === state.reconcilingDefaultPool && p.defaultPool
-                  )
-                ) {
-                  updates.reconcilingDefaultPool = null;
+                if (state.reconcilingDefaultPool) {
+                  const targetPool = nextPools.find(
+                    (p) => p.name === state.reconcilingDefaultPool
+                  );
+                  if (!targetPool || targetPool.defaultPool) {
+                    updates.reconcilingDefaultPool = null;
+                  }
                 }
               }
               return updates;
@@ -787,14 +787,18 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
               break;
             }
             if (msg.eventType === WatchEventType.SNAPSHOT) {
+              sawSnapshotFrame = true;
+              if (pendingBackends === null) {
+                pendingBackends = [];
+              }
+              if (pendingPools === null) {
+                pendingPools = [];
+              }
               if (!msg.backend && !msg.pool && !msg.deletedPoolName) {
-                flushPendingSnapshot();
+                flushPendingSnapshot(true);
                 continue;
               }
               if (msg.backend) {
-                if (pendingBackends === null) {
-                  pendingBackends = [];
-                }
                 const idx = pendingBackends.findIndex((b) => b.id === msg.backend?.id);
                 if (idx >= 0) {
                   pendingBackends[idx] = msg.backend;
@@ -803,9 +807,6 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
                 }
               }
               if (msg.pool) {
-                if (pendingPools === null) {
-                  pendingPools = [];
-                }
                 const idx = pendingPools.findIndex((p) => p.name === msg.pool?.name);
                 if (idx >= 0) {
                   pendingPools[idx] = msg.pool;
@@ -816,7 +817,7 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
               continue;
             }
             if (pendingBackends !== null || pendingPools !== null) {
-              flushPendingSnapshot();
+              flushPendingSnapshot(sawSnapshotFrame);
             }
             set((state) => {
               if (state.sessionEpoch !== startEpoch || state.authRequired) {
@@ -866,10 +867,11 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
             !controller.signal.aborted &&
             get().sessionEpoch === startEpoch &&
             !get().authRequired &&
+            sawSnapshotFrame &&
             ((pendingBackends && pendingBackends.length > 0) ||
               (pendingPools && pendingPools.length > 0))
           ) {
-            flushPendingSnapshot();
+            flushPendingSnapshot(false);
           }
         } catch {
           if (controller.signal.aborted) break;

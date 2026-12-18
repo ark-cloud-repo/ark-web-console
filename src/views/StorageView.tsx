@@ -20,6 +20,7 @@ import { OperationAction, ResourceKind, TransactionMode } from "@ark/proto/ark/v
 import { storageAdminClient, storageClient } from "../api/client";
 import {
   formatSafeStorageError,
+  formatSafeStorageStatus,
   StorageBackendDrawer,
 } from "../components/StorageBackendDrawer";
 import { useClusterStore } from "../store/clusterStore";
@@ -95,14 +96,37 @@ function backendStatusMeta(status: StorageBackendStatus): {
   }
 }
 
+function findPoolBackend(pool: StoragePool, backends: StorageBackend[]): StorageBackend | undefined {
+  if (pool.backendId) {
+    return backends.find((b) => b.id === pool.backendId);
+  }
+  return backends.find((b) => b.csiDriver === pool.csiDriver);
+}
+
+function isPoolBackendReady(pool: StoragePool, backends: StorageBackend[]): boolean {
+  const matched = findPoolBackend(pool, backends);
+  return Boolean(matched && matched.status === StorageBackendStatus.READY);
+}
+
+function pickPreferredVolumePoolName(
+  pools: StoragePool[],
+  matching: StoragePool[]
+): string {
+  const nonDrainingAll = pools.filter((p) => !p.draining);
+  const nonDrainingMatching = matching.filter((p) => !p.draining);
+  const defaultPool = nonDrainingAll.find((p) => p.defaultPool);
+  if (defaultPool) return defaultPool.name;
+  if (nonDrainingMatching.length > 0) return nonDrainingMatching[0].name;
+  if (nonDrainingAll.length > 0) return nonDrainingAll[0].name;
+  return "";
+}
+
 function isPoolBackendKind(
   pool: StoragePool,
   backends: StorageBackend[],
   kind: StorageBackendKind
 ): boolean {
-  const matched = backends.find(
-    (b) => b.id === pool.backendId || b.csiDriver === pool.csiDriver
-  );
+  const matched = findPoolBackend(pool, backends);
   if (matched) return matched.kind === kind;
   const lower = pool.csiDriver.toLowerCase();
   if (kind === StorageBackendKind.LOCAL_PATH) {
@@ -180,6 +204,7 @@ export function StorageView() {
   const modalSubmittingRef = useRef(false);
   const backendActionSeqRef = useRef(0);
   const inFlightBackendRefs = useRef<Map<string, number>>(new Map());
+  const prevCreateVolumeOpenRef = useRef(false);
   const cancelModalBtnRef = useRef<HTMLButtonElement | null>(null);
   const confirmModalBtnRef = useRef<HTMLButtonElement | null>(null);
   const modalReturnFocusRef = useRef<HTMLElement | null>(null);
@@ -273,20 +298,32 @@ export function StorageView() {
       : volumes.filter((v) => activePoolNames.has(v.poolName));
 
   useEffect(() => {
-    const nonDrainingMatching = matchingPools.filter((p) => !p.draining);
-    const nonDrainingAll = storagePools.filter((p) => !p.draining);
-    const defaultPool = nonDrainingAll.find((p) => p.defaultPool);
-    const selectedIsDraining = storagePools.some((p) => p.name === poolName && p.draining);
-    if (!poolName || selectedIsDraining) {
-      if (defaultPool) {
-        setPoolName(defaultPool.name);
-      } else if (nonDrainingMatching.length > 0) {
-        setPoolName(nonDrainingMatching[0].name);
-      } else if (nonDrainingAll.length > 0) {
-        setPoolName(nonDrainingAll[0].name);
+    const wasOpen = prevCreateVolumeOpenRef.current;
+    prevCreateVolumeOpenRef.current = createVolumeOpen;
+    if (!createVolumeOpen) {
+      if (!poolName) {
+        const preferred = pickPreferredVolumePoolName(storagePools, matchingPools);
+        if (preferred) setPoolName(preferred);
       }
+      return;
     }
-  }, [matchingPools, storagePools, poolName]);
+    if (!wasOpen) {
+      const currentValid = storagePools.some((p) => p.name === poolName && !p.draining);
+      if (!poolName || !currentValid) {
+        setPoolName(pickPreferredVolumePoolName(storagePools, matchingPools));
+      }
+      return;
+    }
+    if (!poolName) {
+      const preferred = pickPreferredVolumePoolName(storagePools, matchingPools);
+      if (preferred) setPoolName(preferred);
+    }
+  }, [createVolumeOpen, matchingPools, storagePools, poolName]);
+
+  const selectedVolumePool = storagePools.find((p) => p.name === poolName) ?? null;
+  const isVolumePoolMissing = Boolean(poolName && !selectedVolumePool);
+  const isVolumePoolDraining = Boolean(selectedVolumePool?.draining);
+  const isVolumePoolInvalid = !selectedVolumePool || selectedVolumePool.draining;
 
   const openCreatePoolDrawer = (kind: StorageBackendKind = StorageBackendKind.NFS) => {
     setCreateVolumeOpen(false);
@@ -316,12 +353,7 @@ export function StorageView() {
       targetName: volName.trim() || "draft-volume",
       spec: {
         name: volName.trim(),
-        pool_name:
-          poolName ||
-          storagePools.find((p) => p.defaultPool && !p.draining)?.name ||
-          matchingPools.find((p) => !p.draining)?.name ||
-          storagePools.find((p) => !p.draining)?.name ||
-          "local-path",
+        pool_name: poolName,
         size_gib: Number.parseInt(sizeGib, 10) || 20,
         access_mode: accessMode === VolumeAccessMode.RWX ? "RWX" : "RWO",
       },
@@ -334,7 +366,14 @@ export function StorageView() {
     const resolvedPool = useClusterStore
       .getState()
       .storagePools.find((p) => p.name === resolvedPoolName);
-    if (resolvedPool?.draining) {
+    if (!resolvedPoolName || !resolvedPool) {
+      setValidationNote({
+        ok: false,
+        text: "Selected storage pool is unavailable. Select an active pool to continue.",
+      });
+      return;
+    }
+    if (resolvedPool.draining) {
       setValidationNote({
         ok: false,
         text: `Storage pool '${resolvedPool.name}' is draining and cannot accept new volumes.`,
@@ -397,7 +436,14 @@ export function StorageView() {
       const resolvedPool = useClusterStore
         .getState()
         .storagePools.find((p) => p.name === resolvedPoolName);
-      if (resolvedPool?.draining) {
+      if (!resolvedPoolName || !resolvedPool) {
+        setValidationNote({
+          ok: false,
+          text: "Selected storage pool is unavailable. Select an active pool to continue.",
+        });
+        return;
+      }
+      if (resolvedPool.draining) {
         setValidationNote({
           ok: false,
           text: `Storage pool '${resolvedPool.name}' is draining and cannot accept new volumes.`,
@@ -520,16 +566,16 @@ export function StorageView() {
     if (!setDefaultTarget || modalSubmittingRef.current) return;
     const liveState = useClusterStore.getState();
     const liveTarget = liveState.storagePools.find((p) => p.name === setDefaultTarget.name);
-    const liveBackend = liveTarget
-      ? liveState.storageBackends.find(
-          (b) => b.id === liveTarget.backendId || b.csiDriver === liveTarget.csiDriver
-        )
-      : undefined;
-    const backendReady =
-      !liveBackend ||
-      liveBackend.status === StorageBackendStatus.READY ||
-      liveBackend.status === StorageBackendStatus.UNSPECIFIED;
-    if (!liveTarget || liveTarget.defaultPool || liveTarget.draining || !backendReady) {
+    const backendReady = liveTarget
+      ? isPoolBackendReady(liveTarget, liveState.storageBackends)
+      : false;
+    if (
+      !liveTarget ||
+      liveTarget.defaultPool ||
+      liveTarget.draining ||
+      Boolean(liveState.reconcilingDefaultPool) ||
+      !backendReady
+    ) {
       setActionError("Target pool is no longer eligible to become default.");
       closeConfirmModal();
       return;
@@ -677,10 +723,11 @@ export function StorageView() {
           tag: meta.label,
           color: meta.color,
           bg: meta.bg,
-          text: `${b.displayName} · ${formatSafeStorageError(
-            b.statusDetail || `${b.readyPods}/${b.desiredPods} CSI pods ready`,
-            "Reconciling"
-          )}`,
+          text: `${b.displayName} · ${
+            b.statusDetail
+              ? formatSafeStorageStatus(b.statusDetail, b.status)
+              : `${b.readyPods}/${b.desiredPods} CSI pods ready`
+          }`,
         };
       }),
     ...storagePools
@@ -697,9 +744,7 @@ export function StorageView() {
   ];
 
   const renderPoolCapacityText = (pool: StoragePool): { text: string; pct: number; degraded: boolean } => {
-    const matchedBackend = storageBackends.find(
-      (b) => b.id === pool.backendId || b.csiDriver === pool.csiDriver
-    );
+    const matchedBackend = findPoolBackend(pool, storageBackends);
     const degraded = matchedBackend?.status === StorageBackendStatus.DEGRADED;
     if (pool.totalBytes > 0n) {
       const pct = Math.round((Number(pool.usedBytes) / Number(pool.totalBytes)) * 100);
@@ -1094,7 +1139,7 @@ export function StorageView() {
                         </div>
                         {backend.statusDetail ? (
                           <div className="text-[11px] text-[#a1a1aa]">
-                            {formatSafeStorageError(backend.statusDetail, "")}
+                            {formatSafeStorageStatus(backend.statusDetail, backend.status)}
                           </div>
                         ) : null}
                       </div>
@@ -1194,22 +1239,18 @@ export function StorageView() {
             <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
               {storagePools.map((pool) => {
                 const cap = renderPoolCapacityText(pool);
-                const matchedBackend = storageBackends.find(
-                  (b) => b.id === pool.backendId || b.csiDriver === pool.csiDriver
-                );
-                const backendReady =
-                  !matchedBackend ||
-                  matchedBackend.status === StorageBackendStatus.READY ||
-                  matchedBackend.status === StorageBackendStatus.UNSPECIFIED;
+                const backendReady = isPoolBackendReady(pool, storageBackends);
                 const isReconcilingDefault =
                   reconcilingDefaultPool === pool.name && !pool.defaultPool;
                 const setDefaultDisabledReason = pool.defaultPool
                   ? "Already the default pool"
                   : pool.draining
                     ? "Cannot set a draining pool as default"
-                    : !backendReady
-                      ? "Backend must be Ready before switching default"
-                      : null;
+                    : reconcilingDefaultPool
+                      ? `Default switch to ${reconcilingDefaultPool} is still reconciling`
+                      : !backendReady
+                        ? "Backend must be Ready before switching default"
+                        : null;
                 const isLocalPath = isPoolBackendKind(
                   pool,
                   storageBackends,
@@ -1440,15 +1481,41 @@ export function StorageView() {
                 <select
                   id="vol-pool"
                   value={poolName}
-                  onChange={(e) => setPoolName(e.target.value)}
+                  onChange={(e) => {
+                    setPoolName(e.target.value);
+                    setValidationNote(null);
+                  }}
                   className="mono-telemetry h-8 w-full rounded-[4px] border border-[#27272a] bg-[#09090b] px-2 text-[12px] text-[#fafafa]"
                 >
+                  {isVolumePoolMissing ? (
+                    <option value={poolName} disabled>
+                      {poolName} (Unavailable — select another pool)
+                    </option>
+                  ) : null}
+                  {storagePools.length === 0 && !poolName ? (
+                    <option value="" disabled>
+                      No available storage pools
+                    </option>
+                  ) : null}
                   {storagePools.map((p) => (
                     <option key={p.name} value={p.name} disabled={p.draining}>
                       {p.name} ({p.csiDriver}){p.draining ? " — Draining" : ""}
                     </option>
                   ))}
                 </select>
+                {isVolumePoolInvalid ? (
+                  <p
+                    role="alert"
+                    data-testid="vol-pool-error"
+                    className="mt-1 text-[11px] text-[#ff8597]"
+                  >
+                    {isVolumePoolMissing
+                      ? `Selected storage pool ${poolName} is unavailable. Choose an active pool.`
+                      : isVolumePoolDraining
+                        ? `Selected storage pool ${poolName} is draining and cannot accept new volumes.`
+                        : "No active storage pools are available."}
+                  </p>
+                ) : null}
               </div>
 
               <div className="grid grid-cols-2 gap-2.5">
@@ -1524,8 +1591,8 @@ export function StorageView() {
               </button>
               <button
                 type="submit"
-                disabled={committing}
-                className="h-8 rounded-[4px] bg-[#8b5cf6] px-3.5 text-[12px] font-medium text-[#fafafa] hover:bg-[#a78bfa]"
+                disabled={committing || isVolumePoolInvalid}
+                className="h-8 rounded-[4px] bg-[#8b5cf6] px-3.5 text-[12px] font-medium text-[#fafafa] hover:bg-[#a78bfa] disabled:cursor-not-allowed disabled:opacity-50"
               >
                 {txMode === TransactionMode.STAGED
                   ? "Stage to Draft Cart"
@@ -1551,7 +1618,21 @@ export function StorageView() {
         onClose={() => setBackendDrawerOpen(false)}
       />
 
-      {setDefaultTarget ? (
+      {setDefaultTarget ? (() => {
+        const modalLivePool =
+          storagePools.find((p) => p.name === setDefaultTarget.name) ?? null;
+        const modalBlockedReason = !modalLivePool
+          ? "Target pool is no longer present."
+          : modalLivePool.defaultPool
+            ? "Target pool is already the default pool."
+            : modalLivePool.draining
+              ? "Target pool is draining."
+              : reconcilingDefaultPool
+                ? `Default switch to ${reconcilingDefaultPool} is still reconciling.`
+                : !isPoolBackendReady(modalLivePool, storageBackends)
+                  ? "Target storage backend is not Ready."
+                  : null;
+        return (
         <div
           data-testid="set-default-confirm-modal"
           role="dialog"
@@ -1573,6 +1654,15 @@ export function StorageView() {
               Existing PVCs stay in place. Only new claims without an explicit pool will use{" "}
               <span className="mono-telemetry text-[#fafafa]">{setDefaultTarget.name}</span>.
             </p>
+            {modalBlockedReason ? (
+              <div
+                role="alert"
+                data-testid="set-default-modal-error"
+                className="mt-3 rounded-[4px] border border-[#f43f5e]/50 bg-[#32151f] px-3 py-2 text-[12px] text-[#ff8597]"
+              >
+                {modalBlockedReason}
+              </div>
+            ) : null}
             <div className="mt-4 flex justify-end gap-2">
               <button
                 ref={cancelModalBtnRef}
@@ -1586,16 +1676,17 @@ export function StorageView() {
                 ref={confirmModalBtnRef}
                 type="button"
                 data-testid="confirm-set-default-btn"
-                disabled={modalSubmitting}
+                disabled={modalSubmitting || Boolean(modalBlockedReason)}
                 onClick={() => void handleConfirmSetDefault()}
-                className="h-8 rounded-[4px] bg-[#8b5cf6] px-3.5 text-[12px] font-semibold text-[#09090b] hover:bg-[#a78bfa] disabled:opacity-50"
+                className="h-8 rounded-[4px] bg-[#8b5cf6] px-3.5 text-[12px] font-semibold text-[#09090b] hover:bg-[#a78bfa] disabled:cursor-not-allowed disabled:opacity-50"
               >
                 {modalSubmitting ? "Switching..." : "Confirm Switch"}
               </button>
             </div>
           </div>
         </div>
-      ) : null}
+        );
+      })() : null}
 
       {deletePoolTarget ? (
         <div
