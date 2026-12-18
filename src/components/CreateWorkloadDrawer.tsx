@@ -31,6 +31,17 @@ const DEFAULT_POD_IMAGE = "nginx:1.27-alpine";
 const SYSTEM_SUBNET_NAMES = new Set(["join", "ovn-default"]);
 const PRIVATE_KEY_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/;
 
+function computeMinBootDiskGib(img: CatalogImage | undefined): number {
+  if (!img) return 10;
+  const minDisk = Number(img.minDiskGib ?? 0);
+  const virtualDisk = Number(img.virtualDiskGib ?? 0);
+  return Math.max(
+    10,
+    Number.isFinite(minDisk) ? minDisk : 0,
+    Number.isFinite(virtualDisk) ? virtualDisk : 0
+  );
+}
+
 function parseAuthorizedKeys(raw: string): string[] {
   return raw
     .split(/\r?\n/)
@@ -94,7 +105,7 @@ export function CreateWorkloadDrawer() {
   const cloudInitPasswordRef = useRef<HTMLInputElement | null>(null);
   const [hasCloudInitPassword, setHasCloudInitPassword] = useState(false);
   const [cloudInitSshKeys, setCloudInitSshKeys] = useState("");
-  const [directSubmitting, setDirectSubmitting] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
 
   const clearCloudInitPassword = () => {
     if (cloudInitPasswordRef.current) {
@@ -117,11 +128,13 @@ export function CreateWorkloadDrawer() {
   const nameRef = useRef<HTMLInputElement>(null);
   const subnetRef = useRef<HTMLSelectElement>(null);
   const ipRef = useRef<HTMLInputElement>(null);
+  const bootPoolRef = useRef<HTMLSelectElement>(null);
   const vcpuRef = useRef<HTMLInputElement>(null);
   const ramRef = useRef<HTMLInputElement>(null);
   const mountedRef = useRef(true);
   const validationSeqRef = useRef(0);
   const submitSeqRef = useRef(0);
+  const submittingRef = useRef(false);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -129,6 +142,7 @@ export function CreateWorkloadDrawer() {
       mountedRef.current = false;
       validationSeqRef.current += 1;
       submitSeqRef.current += 1;
+      submittingRef.current = false;
       if (cloudInitPasswordRef.current) {
         cloudInitPasswordRef.current.value = "";
       }
@@ -145,6 +159,8 @@ export function CreateWorkloadDrawer() {
   useEffect(() => {
     validationSeqRef.current += 1;
     submitSeqRef.current += 1;
+    submittingRef.current = false;
+    setSubmitting(false);
     setSubnetId("");
     setSubnetInitialized(false);
     setSubnetManual(false);
@@ -170,11 +186,7 @@ export function CreateWorkloadDrawer() {
         setKind(ResourceKind.VIRTUAL_MACHINE);
         setImageSourceMode("catalog");
         setSelectedImageId(presetImg.id);
-        const minReq = Math.max(
-          10,
-          Number(presetImg.minDiskGib || presetImg.virtualDiskGib || 10)
-        );
-        setBootDiskGib(String(minReq));
+        setBootDiskGib(String(computeMinBootDiskGib(presetImg)));
         setBootStoragePool(presetImg.storagePool || defaultPoolName);
       }
       setLaunchImagePresetId(null);
@@ -198,11 +210,7 @@ export function CreateWorkloadDrawer() {
     setKind(ResourceKind.VIRTUAL_MACHINE);
     setImageSourceMode("catalog");
     setSelectedImageId(presetImg.id);
-    const minReq = Math.max(
-      10,
-      Number(presetImg.minDiskGib || presetImg.virtualDiskGib || 10)
-    );
-    setBootDiskGib(String(minReq));
+    setBootDiskGib(String(computeMinBootDiskGib(presetImg)));
     setBootStoragePool(presetImg.storagePool || defaultPoolName);
     setLaunchImagePresetId(null);
   }, [open, launchImagePresetId, images, storagePools, setLaunchImagePresetId]);
@@ -225,12 +233,7 @@ export function CreateWorkloadDrawer() {
     selectedCatalogImage !== undefined &&
     (selectedCatalogImage.sourceType === ImageSourceType.OCI ||
       selectedCatalogImage.format === ImageFormat.OCI);
-  const minCatalogDiskGib = selectedCatalogImage
-    ? Math.max(
-        1,
-        Number(selectedCatalogImage.minDiskGib || selectedCatalogImage.virtualDiskGib || 1)
-      )
-    : 1;
+  const minCatalogDiskGib = computeMinBootDiskGib(selectedCatalogImage);
   const parsedBootDiskGib = Number.parseInt(bootDiskGib, 10) || 0;
   const isBootDiskTooSmall =
     kind === ResourceKind.VIRTUAL_MACHINE &&
@@ -238,12 +241,21 @@ export function CreateWorkloadDrawer() {
     selectedCatalogImage !== undefined &&
     !isCatalogSelectedOci &&
     parsedBootDiskGib < minCatalogDiskGib;
+  const requiresBootPool =
+    kind === ResourceKind.VIRTUAL_MACHINE &&
+    imageSourceMode === "catalog" &&
+    selectedCatalogImage !== undefined &&
+    !isCatalogSelectedOci;
   const defaultPoolName =
     storagePools.find((p) => p.defaultPool)?.name ?? storagePools[0]?.name ?? "";
   const effectiveBootPool = (bootStoragePool || defaultPoolName).trim();
+  const selectedBootPool = storagePools.find((p) => p.name === effectiveBootPool);
+  const isBootPoolUnavailable = effectiveBootPool !== "" && !selectedBootPool;
+  const isBootPoolInvalid = requiresBootPool && !selectedBootPool;
 
   const parsedSshKeys = parseAuthorizedKeys(cloudInitSshKeys);
-  const hasPrivateKey = PRIVATE_KEY_RE.test(cloudInitSshKeys);
+  const hasPrivateKey =
+    kind === ResourceKind.VIRTUAL_MACHINE && PRIVATE_KEY_RE.test(cloudInitSshKeys);
   const hasCloudInitCreds =
     kind === ResourceKind.VIRTUAL_MACHINE &&
     (cloudInitUsername.trim() !== "" ||
@@ -309,11 +321,13 @@ export function CreateWorkloadDrawer() {
   };
 
   const runBlurValidation = async () => {
+    if (submittingRef.current) return;
     if (!name.trim() && !staticIp.trim()) return;
     if (
       isSubnetInvalid ||
       isDirectHttpImageRef ||
       isBootDiskTooSmall ||
+      isBootPoolInvalid ||
       (kind === ResourceKind.VIRTUAL_MACHINE &&
         (imageSourceMode === "url" ||
           (imageSourceMode === "catalog" && !selectedCatalogImage)))
@@ -369,6 +383,7 @@ export function CreateWorkloadDrawer() {
 
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (submittingRef.current) return;
     setSubmitError(null);
     const form = event.currentTarget;
     if (!form.checkValidity()) {
@@ -416,8 +431,13 @@ export function CreateWorkloadDrawer() {
         setSubmitError(`Boot disk (${parsedBootDiskGib} GiB) must be at least ${minCatalogDiskGib} GiB.`);
         return;
       }
-      if (!isCatalogSelectedOci && !effectiveBootPool) {
-        setSubmitError("Select a boot storage pool for catalog image clone.");
+      if (isBootPoolInvalid) {
+        setSubmitError(
+          isBootPoolUnavailable
+            ? `Selected boot pool ${effectiveBootPool} is no longer available. Select an available storage pool.`
+            : "Select an available boot storage pool for catalog image clone."
+        );
+        bootPoolRef.current?.focus();
         return;
       }
     }
@@ -427,8 +447,49 @@ export function CreateWorkloadDrawer() {
     }
 
     const requestTenant = activeTenant;
+    const op = buildOp(requestTenant);
+    if (mode === TransactionMode.STAGED) {
+      addToDraft(op, requestTenant);
+      setName("");
+      setStaticIp("");
+      clearCloudInitPassword();
+      setOpen(false);
+      setCartOpen(true);
+      return;
+    }
+
+    const submittedName = name.trim();
+    const submittedTargetNode = targetNode.trim();
+    const submittedSubnetId = subnetId;
+    const submittedStaticIp = staticIp.trim();
+    const submittedVcpu = Number.parseInt(vcpu, 10) || 1;
+    const submittedMemoryMib = BigInt((Number.parseInt(ramGib, 10) || 1) * 1024);
+    const submittedSubnetVlan = selectedDrawerSubnet?.vlanId ?? 0;
+    const submittedUseCatalog =
+      imageSourceMode === "catalog" && selectedCatalogImage !== undefined;
+    const submittedCatalogImage = selectedCatalogImage;
+    const submittedIsCatalogOci = isCatalogSelectedOci;
+    const submittedImageRef = imageRef.trim();
+    const submittedBootDiskGib =
+      submittedUseCatalog && !submittedIsCatalogOci
+        ? BigInt(parsedBootDiskGib > 0 ? parsedBootDiskGib : minCatalogDiskGib)
+        : 0n;
+    const submittedBootPool =
+      submittedUseCatalog && !submittedIsCatalogOci ? effectiveBootPool : "";
+    const submittedHasCloudInitCreds = hasCloudInitCreds;
+    const submittedCloudInitUsername = cloudInitUsername.trim() || "ubuntu";
+    const submittedSshKeys = [...parsedSshKeys];
+
+    let submittedPassword = "";
+    if (submittedHasCloudInitCreds) {
+      submittedPassword = cloudInitPasswordRef.current?.value ?? "";
+      clearCloudInitPassword();
+    }
+
     const reqSeq = ++submitSeqRef.current;
     validationSeqRef.current += 1;
+    submittingRef.current = true;
+    setSubmitting(true);
     const isCurrent = () =>
       mountedRef.current &&
       useClusterStore.getState().activeTenant === requestTenant &&
@@ -436,16 +497,6 @@ export function CreateWorkloadDrawer() {
       useClusterStore.getState().createWorkloadOpen;
 
     try {
-      const op = buildOp(requestTenant);
-      if (mode === TransactionMode.STAGED) {
-        addToDraft(op, requestTenant);
-        setName("");
-        setStaticIp("");
-        clearCloudInitPassword();
-        setOpen(false);
-        setCartOpen(true);
-        return;
-      }
       const validation = await validateSingleOperation([op]);
       if (!isCurrent()) return;
       const failedResult = validation.results.find((r) => !r.passed);
@@ -455,7 +506,6 @@ export function CreateWorkloadDrawer() {
           setServerFieldError(ipRef.current, true);
           ipRef.current?.focus();
         }
-        clearCloudInitPassword();
         setValidationStatus({
           state: "failed",
           message: msg,
@@ -464,68 +514,53 @@ export function CreateWorkloadDrawer() {
         return;
       }
 
-      if (hasCloudInitCreds) {
-        setDirectSubmitting(true);
-        const rawPassword = cloudInitPasswordRef.current?.value ?? "";
+      if (submittedHasCloudInitCreds) {
+        const created = await workloadClient.createWorkload({
+          tenantId: requestTenant,
+          name: submittedName,
+          kind: WorkloadKind.VM,
+          targetNode: submittedTargetNode,
+          spec: create(WorkloadSpecSchema, {
+            vcpu: submittedVcpu,
+            memoryMib: submittedMemoryMib,
+            imageRef: submittedUseCatalog
+              ? submittedIsCatalogOci
+                ? submittedCatalogImage?.sourceRef ?? ""
+                : ""
+              : submittedImageRef,
+            imageId: submittedUseCatalog ? submittedCatalogImage?.id ?? "" : "",
+            bootDiskGib: submittedBootDiskGib,
+            bootStoragePool: submittedBootPool,
+            nics: [
+              create(NetworkAttachmentSchema, {
+                nicName: "eth0",
+                subnetId: submittedSubnetId,
+                ipAddress: submittedStaticIp,
+                vlanId: submittedSubnetVlan,
+              }),
+            ],
+          }),
+          cloudInitInput: create(CloudInitInputSchema, {
+            username: submittedCloudInitUsername,
+            password: submittedPassword,
+            sshAuthorizedKeys: submittedSshKeys,
+          }),
+        });
+        submittedPassword = "";
+        if (!isCurrent()) return;
+        setCloudInitUsername("");
+        setCloudInitSshKeys("");
+        applyMutationReceipt(created.receipt, undefined, requestTenant);
+        await refreshAll();
+        if (!isCurrent()) return;
+        setName("");
+        setStaticIp("");
         clearCloudInitPassword();
-        try {
-          const selectedSubnet = subnets.find((s) => s.id === subnetId);
-          const vcpuNum = Number.parseInt(vcpu, 10) || 1;
-          const memoryMib = BigInt((Number.parseInt(ramGib, 10) || 1) * 1024);
-          const useCatalog =
-            imageSourceMode === "catalog" && selectedCatalogImage !== undefined;
-          const created = await workloadClient.createWorkload({
-            tenantId: requestTenant,
-            name: name.trim(),
-            kind: WorkloadKind.VM,
-            targetNode: targetNode.trim(),
-            spec: create(WorkloadSpecSchema, {
-              vcpu: vcpuNum,
-              memoryMib,
-              imageRef: useCatalog
-                ? isCatalogSelectedOci
-                  ? selectedCatalogImage.sourceRef
-                  : ""
-                : imageRef.trim(),
-              imageId: useCatalog ? selectedCatalogImage.id : "",
-              bootDiskGib:
-                useCatalog && !isCatalogSelectedOci
-                  ? BigInt(parsedBootDiskGib > 0 ? parsedBootDiskGib : minCatalogDiskGib)
-                  : 0n,
-              bootStoragePool:
-                useCatalog && !isCatalogSelectedOci ? effectiveBootPool : "",
-              nics: [
-                create(NetworkAttachmentSchema, {
-                  nicName: "eth0",
-                  subnetId,
-                  ipAddress: staticIp.trim(),
-                  vlanId: selectedSubnet?.vlanId ?? 0,
-                }),
-              ],
-            }),
-            cloudInitInput: create(CloudInitInputSchema, {
-              username: cloudInitUsername.trim() || "ubuntu",
-              password: rawPassword,
-              sshAuthorizedKeys: parsedSshKeys,
-            }),
-          });
-          if (!isCurrent()) return;
-          setCloudInitUsername("");
-          setCloudInitSshKeys("");
-          applyMutationReceipt(created.receipt, undefined, requestTenant);
-          await refreshAll();
-          if (!isCurrent()) return;
-          setName("");
-          setStaticIp("");
-          setOpen(false);
-          return;
-        } finally {
-          clearCloudInitPassword();
-          setDirectSubmitting(false);
-        }
+        setOpen(false);
+        return;
       }
 
-      const committed = await commitTransaction([op], `Create workload ${name.trim()}`, {
+      const committed = await commitTransaction([op], `Create workload ${submittedName}`, {
         tenantId: requestTenant,
       });
       if (!isCurrent()) return;
@@ -537,9 +572,14 @@ export function CreateWorkloadDrawer() {
       clearCloudInitPassword();
       setOpen(false);
     } catch (err) {
-      clearCloudInitPassword();
       if (!isCurrent()) return;
       setSubmitError(err instanceof Error ? err.message : "Commit failed");
+    } finally {
+      submittedPassword = "";
+      if (isCurrent()) {
+        submittingRef.current = false;
+        setSubmitting(false);
+      }
     }
   };
 
@@ -601,6 +641,7 @@ export function CreateWorkloadDrawer() {
                 type="button"
                 onClick={() => {
                   clearCloudInitPassword();
+                  setCloudInitSshKeys("");
                   setCloudInitOpen(false);
                   setKind(ResourceKind.POD);
                   if (!imageRef.trim() || imageRef === DEFAULT_VM_IMAGE) {
@@ -882,14 +923,8 @@ export function CreateWorkloadDrawer() {
                         setSelectedImageId(nextId);
                         const chosen = readyImages.find((i) => i.id === nextId);
                         if (chosen) {
-                          const minDisk = Math.max(
-                            10,
-                            Number(chosen.minDiskGib || chosen.virtualDiskGib || 10)
-                          );
-                          setBootDiskGib(String(minDisk));
-                          if (chosen.storagePool) {
-                            setBootStoragePool(chosen.storagePool);
-                          }
+                          setBootDiskGib(String(computeMinBootDiskGib(chosen)));
+                          setBootStoragePool(chosen.storagePool || defaultPoolName);
                         }
                       }}
                       className="mono-telemetry h-8 w-full rounded-[4px] border border-[#27272a] bg-[#18181b] px-2 text-[12px] text-[#fafafa]"
@@ -902,7 +937,7 @@ export function CreateWorkloadDrawer() {
                       {readyImages.map((img) => (
                         <option key={img.id} value={img.id}>
                           {img.name} ({ImageFormat[img.format]} · min{" "}
-                          {String(img.minDiskGib || img.virtualDiskGib || 1)} GiB)
+                          {String(computeMinBootDiskGib(img))} GiB)
                         </option>
                       ))}
                     </select>
@@ -935,18 +970,45 @@ export function CreateWorkloadDrawer() {
                           Boot Pool
                         </label>
                         <select
+                          ref={bootPoolRef}
                           id="wl-boot-pool"
+                          data-testid="wl-boot-pool-select"
+                          aria-invalid={isBootPoolInvalid ? "true" : "false"}
                           value={effectiveBootPool}
-                          onChange={(e) => setBootStoragePool(e.target.value)}
+                          onChange={(e) => {
+                            setBootStoragePool(e.target.value);
+                            setSubmitError(null);
+                          }}
                           className="mono-telemetry h-8 w-full rounded-[4px] border border-[#27272a] bg-[#18181b] px-2 text-[12px] text-[#fafafa]"
                         >
-                          {storagePools.map((p) => (
-                            <option key={p.name} value={p.name}>
-                              {p.name}
+                          {isBootPoolUnavailable ? (
+                            <option value={effectiveBootPool} disabled>
+                              {effectiveBootPool} (Unavailable — select another pool)
                             </option>
-                          ))}
+                          ) : null}
+                          {storagePools.length === 0 && !isBootPoolUnavailable ? (
+                            <option value="">No storage pools available</option>
+                          ) : (
+                            storagePools.map((p) => (
+                              <option key={p.name} value={p.name}>
+                                {p.name}
+                              </option>
+                            ))
+                          )}
                         </select>
                       </div>
+                    </div>
+                  ) : null}
+
+                  {isBootPoolInvalid ? (
+                    <div
+                      data-testid="wl-boot-pool-error"
+                      role="alert"
+                      className="text-[11px] text-[#f43f5e]"
+                    >
+                      {isBootPoolUnavailable
+                        ? `Selected boot pool ${effectiveBootPool} is unavailable. Select an available storage pool.`
+                        : "Select an available boot storage pool for catalog image clone."}
                     </div>
                   ) : null}
 
@@ -1185,12 +1247,19 @@ export function CreateWorkloadDrawer() {
           </button>
           <button
             type="submit"
-            disabled={committing || directSubmitting || isStagedCloudInitBlocked || hasPrivateKey}
+            disabled={
+              submitting ||
+              committing ||
+              isStagedCloudInitBlocked ||
+              hasPrivateKey ||
+              isBootPoolInvalid ||
+              isBootDiskTooSmall
+            }
             className="h-8 rounded-[4px] bg-[#8b5cf6] px-3.5 text-[12px] font-medium text-[#fafafa] hover:bg-[#a78bfa] disabled:opacity-50"
           >
             {mode === TransactionMode.STAGED
               ? "Stage to Draft Cart"
-              : committing || directSubmitting
+              : submitting || committing
                 ? "Committing..."
                 : "Commit & Deploy"}
           </button>
