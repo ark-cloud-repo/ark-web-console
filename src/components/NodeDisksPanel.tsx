@@ -222,8 +222,11 @@ function isPriority2HardwareStableId(suffix: string): boolean {
 function isValidHardwareWwn(wwn: string): boolean {
   const trimmed = wwn.trim();
   if (!trimmed || isPlaceholderValue(trimmed)) return false;
-  if (!/^(0x|naa\.|eui\.|t10\.|uuid\.)?[0-9a-fA-F-]{8,}$/.test(trimmed)) return false;
-  return /[1-9a-fA-F]/.test(trimmed);
+  const match = /^(?:0x|naa\.|eui\.|t10\.|uuid\.)?([0-9a-fA-F-]{8,})$/i.exec(trimmed);
+  if (!match) return false;
+  const body = match[1];
+  if (isPlaceholderValue(body)) return false;
+  return /[1-9a-fA-F]/.test(body);
 }
 
 function isValidHardwareSerial(serial: string): boolean {
