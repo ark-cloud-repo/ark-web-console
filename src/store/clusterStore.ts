@@ -1,4 +1,5 @@
 import { create as createStore } from "zustand";
+import { Code, ConnectError } from "@connectrpc/connect";
 import { useTransactionStore } from "./transactionStore";
 import { ActivityStatus, type ActivityEvent } from "@ark/proto/ark/v1/activity_pb";
 import {
@@ -11,6 +12,7 @@ import type { CatalogImage } from "@ark/proto/ark/v1/image_pb";
 import type { Subnet, Vpc } from "@ark/proto/ark/v1/network_pb";
 import type { Node } from "@ark/proto/ark/v1/node_pb";
 import type { PluginManifest } from "@ark/proto/ark/v1/plugin_pb";
+import type { StorageBackend } from "@ark/proto/ark/v1/storage_admin_pb";
 import type { StoragePool, Volume, VolumeSnapshot } from "@ark/proto/ark/v1/storage_pb";
 import { type ConsoleKind, type Workload } from "@ark/proto/ark/v1/workload_pb";
 import {
@@ -24,6 +26,7 @@ import {
   nodeClient,
   pluginClient,
   registerUnauthorizedHandler,
+  storageAdminClient,
   storageClient,
   workloadClient,
 } from "../api/client";
@@ -57,6 +60,11 @@ export interface ClusterState {
   vpcs: Vpc[];
   subnets: Subnet[];
   storagePools: StoragePool[];
+  storageBackends: StorageBackend[];
+  talosInClusterApiAvailable: boolean;
+  storageBackendsLoaded: boolean;
+  storageBackendsError: string | null;
+  reconcilingDefaultPool: string | null;
   volumes: Volume[];
   snapshots: VolumeSnapshot[];
   nodes: Node[];
@@ -94,6 +102,10 @@ export interface ClusterState {
   setLaunchImagePresetId: (imageId: string | null) => void;
   upsertCatalogImage: (img: CatalogImage) => void;
   removeCatalogImage: (imageId: string) => void;
+  upsertStorageBackend: (backend: StorageBackend) => void;
+  upsertStoragePool: (pool: StoragePool) => void;
+  removeStoragePool: (poolName: string) => void;
+  setReconcilingDefaultPool: (poolName: string | null) => void;
   setCreateWorkloadOpen: (open: boolean) => void;
   setCreateSubnetOpen: (open: boolean) => void;
   setCreateVolumeOpen: (open: boolean) => void;
@@ -134,6 +146,11 @@ function sessionResetState(
     vpcs: [],
     subnets: [],
     storagePools: [],
+    storageBackends: [],
+    talosInClusterApiAvailable: false,
+    storageBackendsLoaded: false,
+    storageBackendsError: null,
+    reconcilingDefaultPool: null,
     volumes: [],
     snapshots: [],
     nodes: [],
@@ -198,6 +215,11 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
   vpcs: [],
   subnets: [],
   storagePools: [],
+  storageBackends: [],
+  talosInClusterApiAvailable: false,
+  storageBackendsLoaded: false,
+  storageBackendsError: null,
+  reconcilingDefaultPool: null,
   volumes: [],
   snapshots: [],
   nodes: [],
@@ -283,6 +305,38 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
     set((state) => ({
       images: state.images.filter((cur) => cur.id !== imageId),
     })),
+  upsertStorageBackend: (backend) =>
+    set((state) => {
+      const exists = state.storageBackends.some((cur) => cur.id === backend.id);
+      return {
+        storageBackends: exists
+          ? state.storageBackends.map((cur) => (cur.id === backend.id ? backend : cur))
+          : [...state.storageBackends, backend],
+        storageBackendsLoaded: true,
+        storageBackendsError: null,
+      };
+    }),
+  upsertStoragePool: (pool) =>
+    set((state) => {
+      const exists = state.storagePools.some((cur) => cur.name === pool.name);
+      const nextPools = exists
+        ? state.storagePools.map((cur) => (cur.name === pool.name ? pool : cur))
+        : [...state.storagePools, pool];
+      return {
+        storagePools: nextPools,
+        reconcilingDefaultPool:
+          pool.defaultPool && state.reconcilingDefaultPool === pool.name
+            ? null
+            : state.reconcilingDefaultPool,
+      };
+    }),
+  removeStoragePool: (poolName) =>
+    set((state) => ({
+      storagePools: state.storagePools.filter((cur) => cur.name !== poolName),
+      reconcilingDefaultPool:
+        state.reconcilingDefaultPool === poolName ? null : state.reconcilingDefaultPool,
+    })),
+  setReconcilingDefaultPool: (poolName) => set({ reconcilingDefaultPool: poolName }),
   setCreateWorkloadOpen: (open) => set({ createWorkloadOpen: open }),
   setCreateSubnetOpen: (open) => set({ createSubnetOpen: open }),
   setCreateVolumeOpen: (open) => set({ createVolumeOpen: open }),
@@ -352,6 +406,7 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
       vpcsRes,
       subnetsRes,
       poolsRes,
+      backendsRes,
       volumesRes,
       nodesRes,
       activitiesRes,
@@ -362,6 +417,7 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
       networkClient.listVpcs({ tenantId }),
       networkClient.listSubnets({ tenantId, vpcId: "" }),
       storageClient.listStoragePools({}),
+      storageAdminClient.listStorageBackends({}),
       storageClient.listVolumes({ tenantId }),
       nodeClient.listNodes({}),
       activityClient.listActivities({
@@ -380,21 +436,52 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
     const vpcs = vpcsRes.status === "fulfilled" ? vpcsRes.value.vpcs : get().vpcs;
     const subnets =
       subnetsRes.status === "fulfilled" ? subnetsRes.value.subnets : get().subnets;
-    const storagePools =
+    let storagePools =
       poolsRes.status === "fulfilled" ? poolsRes.value.pools : get().storagePools;
+    let storageBackends = get().storageBackends;
+    let talosInClusterApiAvailable = get().talosInClusterApiAvailable;
+    let storageBackendsLoaded = get().storageBackendsLoaded;
+    let storageBackendsError: string | null = null;
+    if (backendsRes.status === "fulfilled") {
+      storageBackends = backendsRes.value.backends;
+      talosInClusterApiAvailable = backendsRes.value.talosInClusterApiAvailable;
+      storageBackendsLoaded = true;
+      storageBackendsError = null;
+      if (backendsRes.value.pools.length > 0) {
+        storagePools = backendsRes.value.pools;
+      }
+    } else if (
+      backendsRes.reason instanceof ConnectError &&
+      backendsRes.reason.code === Code.Unimplemented
+    ) {
+      storageBackendsLoaded = false;
+      storageBackendsError = "Storage admin API unavailable on current control plane";
+    } else {
+      storageBackendsError = "Failed to load storage backends";
+    }
     const volumes =
       volumesRes.status === "fulfilled" ? volumesRes.value.volumes : get().volumes;
     const nodes = nodesRes.status === "fulfilled" ? nodesRes.value.nodes : get().nodes;
     const singleNodeCluster =
       nodesRes.status === "fulfilled"
         ? nodesRes.value.singleNodeCluster
-        : get().singleNodeCluster;
+        : backendsRes.status === "fulfilled"
+          ? backendsRes.value.singleNodeCluster
+          : get().singleNodeCluster;
     const activities =
       activitiesRes.status === "fulfilled"
         ? activitiesRes.value.events
         : get().activities;
     const plugins =
       pluginsRes.status === "fulfilled" ? pluginsRes.value.plugins : get().plugins;
+    const curReconciling = get().reconcilingDefaultPool;
+    const reconcilingTarget = curReconciling
+      ? storagePools.find((p) => p.name === curReconciling)
+      : undefined;
+    const reconcilingDefaultPool =
+      curReconciling && (!reconcilingTarget || reconcilingTarget.defaultPool)
+        ? null
+        : curReconciling;
 
     const results = [
       workloadsRes,
@@ -430,6 +517,11 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
       vpcs,
       subnets,
       storagePools,
+      storageBackends,
+      talosInClusterApiAvailable,
+      storageBackendsLoaded,
+      storageBackendsError,
+      reconcilingDefaultPool,
       volumes,
       nodes,
       singleNodeCluster,
@@ -639,8 +731,158 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
       }
     };
 
+    const runStorageBackendStream = async () => {
+      while (!controller.signal.aborted) {
+        if (get().authRequired) {
+          await new Promise((resolve) => setTimeout(resolve, 3000));
+          continue;
+        }
+        const startEpoch = get().sessionEpoch;
+        try {
+          let pendingBackends: StorageBackend[] | null = null;
+          let pendingPools: StoragePool[] | null = null;
+          let sawSnapshotFrame = false;
+          const flushPendingSnapshot = (replaceEmpty: boolean) => {
+            if (pendingBackends === null && pendingPools === null) {
+              return;
+            }
+            const nextBackends = pendingBackends ?? [];
+            const nextPools = pendingPools ?? [];
+            pendingBackends = null;
+            pendingPools = null;
+            set((state) => {
+              if (state.sessionEpoch !== startEpoch || state.authRequired) {
+                return state;
+              }
+              const updates: Partial<ClusterState> = {
+                storageBackendsLoaded: true,
+                storageBackendsError: null,
+              };
+              if (nextBackends.length > 0 || replaceEmpty) {
+                updates.storageBackends = nextBackends;
+              }
+              if (nextPools.length > 0 || replaceEmpty) {
+                updates.storagePools = nextPools;
+                if (state.reconcilingDefaultPool) {
+                  const targetPool = nextPools.find(
+                    (p) => p.name === state.reconcilingDefaultPool
+                  );
+                  if (!targetPool || targetPool.defaultPool) {
+                    updates.reconcilingDefaultPool = null;
+                  }
+                }
+              }
+              return updates;
+            });
+          };
+          for await (const msg of storageAdminClient.watchStorageBackends(
+            {},
+            { signal: controller.signal }
+          )) {
+            if (
+              controller.signal.aborted ||
+              get().sessionEpoch !== startEpoch ||
+              get().authRequired
+            ) {
+              break;
+            }
+            if (msg.eventType === WatchEventType.SNAPSHOT) {
+              sawSnapshotFrame = true;
+              if (pendingBackends === null) {
+                pendingBackends = [];
+              }
+              if (pendingPools === null) {
+                pendingPools = [];
+              }
+              if (!msg.backend && !msg.pool && !msg.deletedPoolName) {
+                flushPendingSnapshot(true);
+                continue;
+              }
+              if (msg.backend) {
+                const idx = pendingBackends.findIndex((b) => b.id === msg.backend?.id);
+                if (idx >= 0) {
+                  pendingBackends[idx] = msg.backend;
+                } else {
+                  pendingBackends.push(msg.backend);
+                }
+              }
+              if (msg.pool) {
+                const idx = pendingPools.findIndex((p) => p.name === msg.pool?.name);
+                if (idx >= 0) {
+                  pendingPools[idx] = msg.pool;
+                } else {
+                  pendingPools.push(msg.pool);
+                }
+              }
+              continue;
+            }
+            if (pendingBackends !== null || pendingPools !== null) {
+              flushPendingSnapshot(sawSnapshotFrame);
+            }
+            set((state) => {
+              if (state.sessionEpoch !== startEpoch || state.authRequired) {
+                return state;
+              }
+              let nextBackends = state.storageBackends;
+              let nextPools = state.storagePools;
+              let nextReconciling = state.reconcilingDefaultPool;
+              if (msg.eventType === WatchEventType.UPSERT) {
+                if (msg.backend) {
+                  const incomingBackend = msg.backend;
+                  const exists = nextBackends.some((b) => b.id === incomingBackend.id);
+                  nextBackends = exists
+                    ? nextBackends.map((b) =>
+                        b.id === incomingBackend.id ? incomingBackend : b
+                      )
+                    : [...nextBackends, incomingBackend];
+                }
+                if (msg.pool) {
+                  const incomingPool = msg.pool;
+                  const exists = nextPools.some((p) => p.name === incomingPool.name);
+                  nextPools = exists
+                    ? nextPools.map((p) =>
+                        p.name === incomingPool.name ? incomingPool : p
+                      )
+                    : [...nextPools, incomingPool];
+                  if (incomingPool.defaultPool && nextReconciling === incomingPool.name) {
+                    nextReconciling = null;
+                  }
+                }
+              } else if (msg.eventType === WatchEventType.DELETE && msg.deletedPoolName) {
+                nextPools = nextPools.filter((p) => p.name !== msg.deletedPoolName);
+                if (nextReconciling === msg.deletedPoolName) {
+                  nextReconciling = null;
+                }
+              }
+              return {
+                storageBackends: nextBackends,
+                storagePools: nextPools,
+                reconcilingDefaultPool: nextReconciling,
+                storageBackendsLoaded: true,
+                storageBackendsError: null,
+              };
+            });
+          }
+          if (
+            !controller.signal.aborted &&
+            get().sessionEpoch === startEpoch &&
+            !get().authRequired &&
+            sawSnapshotFrame &&
+            ((pendingBackends && pendingBackends.length > 0) ||
+              (pendingPools && pendingPools.length > 0))
+          ) {
+            flushPendingSnapshot(false);
+          }
+        } catch {
+          if (controller.signal.aborted) break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 3000));
+      }
+    };
+
     void runWorkloadStream();
     void runImageStream();
+    void runStorageBackendStream();
     void runActivityStream();
 
     return () => {
