@@ -23,6 +23,7 @@ import {
   formatSafeStorageStatus,
   StorageBackendDrawer,
 } from "../components/StorageBackendDrawer";
+import { NodeDisksPanel } from "../components/NodeDisksPanel";
 import { useClusterStore } from "../store/clusterStore";
 import {
   buildTransactionOperation,
@@ -36,7 +37,7 @@ import {
   volumeStatusLabel,
 } from "../utils/format";
 
-type StorageTab = "volumes" | "backends";
+type StorageTab = "volumes" | "backends" | "disks";
 
 function classifyCsiBackend(driver: string): string {
   const lower = driver.toLowerCase();
@@ -191,6 +192,7 @@ export function StorageView() {
   const [setDefaultTarget, setSetDefaultTarget] = useState<StoragePool | null>(null);
   const [deletePoolTarget, setDeletePoolTarget] = useState<StoragePool | null>(null);
   const [disableBackendTarget, setDisableBackendTarget] = useState<StorageBackend | null>(null);
+  const [diskConfirmOpen, setDiskConfirmOpen] = useState(false);
   const [modalSubmitting, setModalSubmitting] = useState(false);
 
   const volTableId = useId();
@@ -234,7 +236,9 @@ export function StorageView() {
     setActionError(null);
   }, [activeTenant]);
 
-  const anyModalOpen = Boolean(setDefaultTarget || deletePoolTarget || disableBackendTarget);
+  const anyModalOpen = Boolean(
+    setDefaultTarget || deletePoolTarget || disableBackendTarget || diskConfirmOpen
+  );
 
   useEffect(() => {
     if (!anyModalOpen) return;
@@ -771,6 +775,11 @@ export function StorageView() {
           <h1 className="text-[13px] font-semibold uppercase tracking-wider text-[#fafafa]">
             Storage — Volumes & Snapshots
           </h1>
+          {activeTab === "disks" ? (
+            <span className="mono-telemetry rounded-[4px] bg-[#302445] px-1.5 py-0.5 text-[10px] font-semibold text-[#bda5ff]">
+              STAGE 2 · HCI
+            </span>
+          ) : null}
           {activeTab === "volumes" ? (
             <div
               role="group"
@@ -852,6 +861,20 @@ export function StorageView() {
           }`}
         >
           Backends & Pools
+        </button>
+        <button
+          type="button"
+          role="tab"
+          data-testid="storage-tab-disks"
+          aria-selected={activeTab === "disks"}
+          onClick={() => setActiveTab("disks")}
+          className={`h-7 rounded-[4px] border px-3 text-[12px] font-medium ${
+            activeTab === "disks"
+              ? "border-[#8b5cf6] bg-[#251d36] text-[#d4c5ff]"
+              : "border-[#27272a] bg-[#18181b] text-[#a1a1aa] hover:text-[#fafafa]"
+          }`}
+        >
+          Node Disks
         </button>
       </div>
 
@@ -1067,6 +1090,8 @@ export function StorageView() {
             </table>
           </div>
         </>
+      ) : activeTab === "disks" ? (
+        <NodeDisksPanel onModalOpenChange={setDiskConfirmOpen} />
       ) : (
         <div data-testid="storage-backends-pools-panel" className="space-y-4">
           {storageBackendsError ? (
