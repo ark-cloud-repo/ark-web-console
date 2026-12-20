@@ -112,6 +112,13 @@ interface Phase5MockState {
   nodes: Array<Record<string, unknown>>;
   rewired: boolean;
   restored: boolean;
+  plugins: Array<Record<string, unknown>>;
+  pluginConfigCalls: Array<Record<string, unknown>>;
+  failNextPluginConfigMessage: string;
+  dnsSyncCalls: Array<Record<string, unknown>>;
+  faasFunctions: Array<Record<string, unknown>>;
+  discoveredVms: Array<Record<string, unknown>>;
+  migrationJobs: Array<Record<string, unknown>>;
 }
 
 function createPhase5State(): Phase5MockState {
@@ -355,6 +362,13 @@ function createPhase5State(): Phase5MockState {
     delayWatchTopologyMsByTenant: {},
     rewired: false,
     restored: false,
+    plugins: [],
+    pluginConfigCalls: [],
+    failNextPluginConfigMessage: "",
+    dnsSyncCalls: [],
+    faasFunctions: [],
+    discoveredVms: [],
+    migrationJobs: [],
     workloads: [
       {
         id: "wl-vm-db-01",
@@ -2177,6 +2191,292 @@ async function mountPhase5Mocks(browser: Browser, state: Phase5MockState) {
         receipt: { revision: { id: nextRev, committedAt: "2026-12-05T09:20:00Z" }, activityId: actId },
         activity: commitActivity,
       });
+      return;
+    }
+
+    if (url.endsWith("PluginService/WatchPlugins")) {
+      const frames = state.plugins.map((p) =>
+        encodeConnectFrame({ eventType: 1, plugin: p })
+      );
+      frames.push(encodeConnectEndFrame());
+      await route.fulfill({
+        status: 200,
+        headers: CORS_HEADERS,
+        contentType: "application/connect+json",
+        body: Buffer.concat(frames),
+      });
+      return;
+    }
+    if (url.endsWith("PluginService/ListPlugins")) {
+      await ok({ plugins: state.plugins });
+      return;
+    }
+    if (url.endsWith("PluginService/EnablePlugin")) {
+      const id = String(body.id ?? "");
+      const plugin = state.plugins.find((p) => p.id === id);
+      if (plugin) {
+        plugin.status = 3;
+        plugin.readyPods = 1;
+        plugin.desiredPods = 1;
+        plugin.helmReleaseReady = true;
+        if (typeof body.configJson === "string" && body.configJson) {
+          plugin.configJson = body.configJson;
+        }
+        const endpoints: Record<string, string> = {
+          "ext-dns-dhcp": "http://ext-dns-dhcp.ark-plugins.svc:8091",
+          "faas-kata": "http://faas-kata.ark-plugins.svc:8092",
+          "ai-jev-mcp": "http://ai-jev-mcp.ark-plugins.svc:8093/mcp",
+          "warm-migrator": "http://warm-migrator.ark-plugins.svc:8094",
+        };
+        plugin.activeEndpoint = endpoints[id] ?? "";
+      }
+      await ok({
+        plugin,
+        receipt: { revision: { id: "rev-plug-enable", committedAt: "2026-12-20T18:00:00Z" } },
+      });
+      return;
+    }
+    if (url.endsWith("PluginService/DisablePlugin")) {
+      const id = String(body.id ?? "");
+      const plugin = state.plugins.find((p) => p.id === id);
+      if (plugin) {
+        plugin.status = 5;
+        plugin.readyPods = 0;
+        plugin.desiredPods = 0;
+        plugin.activeEndpoint = "";
+      }
+      await ok({
+        plugin,
+        receipt: { revision: { id: "rev-plug-disable", committedAt: "2026-12-20T18:01:00Z" } },
+      });
+      return;
+    }
+    if (url.endsWith("PluginConfigService/UpdatePluginConfig")) {
+      state.pluginConfigCalls.push(body);
+      if (state.failNextPluginConfigMessage) {
+        const msg = state.failNextPluginConfigMessage;
+        state.failNextPluginConfigMessage = "";
+        await route.fulfill({
+          status: 400,
+          headers: CORS_HEADERS,
+          contentType: "application/json",
+          body: JSON.stringify({ code: "invalid_argument", message: msg }),
+        });
+        return;
+      }
+      const id = String(body.id ?? "");
+      const plugin = state.plugins.find((p) => p.id === id);
+      if (plugin) {
+        if (typeof body.configJson === "string") {
+          plugin.configJson = body.configJson;
+        }
+        const secretValues = (body.secretValues as Record<string, string> | undefined) ?? {};
+        const deleteKeys = (body.deleteSecretKeys as string[] | undefined) ?? [];
+        const keys = (plugin.secretKeys as Array<Record<string, unknown>> | undefined) ?? [];
+        for (const entry of keys) {
+          const k = String(entry.key ?? "");
+          if (deleteKeys.includes(k)) entry.configured = false;
+          if (secretValues[k]) entry.configured = true;
+        }
+      }
+      await ok({
+        plugin,
+        receipt: { revision: { id: "rev-plug-cfg", committedAt: "2026-12-20T18:02:00Z" } },
+      });
+      return;
+    }
+    if (url.endsWith("DnsDhcpService/GetDnsDhcpStatus")) {
+      await ok({
+        zone: "prod.ark.internal",
+        leaseCount: 1,
+        lastSerial: 42,
+        targets: [
+          { target: "coredns", configured: true, synced: true, statusCode: 200, message: "zone synced" },
+          { target: "kea", configured: true, synced: true, statusCode: 200, message: "subnet4 synced" },
+          { target: "powerdns", configured: true, synced: true, statusCode: 200, message: "rrsets synced" },
+          { target: "technitium", configured: false, synced: false, statusCode: 0, message: "optional" },
+        ],
+      });
+      return;
+    }
+    if (url.endsWith("DnsDhcpService/PreviewDnsDhcpSync")) {
+      await ok({
+        zone: "prod.ark.internal",
+        serial: 42,
+        leases: [
+          {
+            hostname: "vm-db-primary-01.prod.ark.internal",
+            ipAddress: "10.20.1.10",
+            macAddress: "52:54:00:a1:2c:09",
+            subnetId: "sub-prod",
+            subnetCidr: "10.20.1.0/24",
+            gatewayIp: "10.20.1.1",
+            ttlSeconds: 300,
+            workloadId: "wl-vm-db-01",
+          },
+        ],
+        corednsZone: "$ORIGIN prod.ark.internal.\nvm-db-primary-01 IN A 10.20.1.10",
+        keaConfigJson: JSON.stringify({ Dhcp4: { subnet4: [{ id: 1, subnet: "10.20.1.0/24" }] } }),
+        powerdnsRrsetsJson: JSON.stringify({ rrsets: [{ name: "vm-db-primary-01.prod.ark.internal.", type: "A" }] }),
+      });
+      return;
+    }
+    if (url.endsWith("DnsDhcpService/TriggerDnsDhcpSync")) {
+      state.dnsSyncCalls.push(body);
+      await ok({
+        zone: "prod.ark.internal",
+        serial: 43,
+        leaseCount: 1,
+        targets: [
+          { target: "coredns", configured: true, synced: true, statusCode: 200, message: "zone synced" },
+        ],
+        syncedAt: "2026-12-20T18:03:00Z",
+      });
+      return;
+    }
+    if (url.endsWith("FaasService/ListFaasFunctions")) {
+      await ok({ functions: state.faasFunctions });
+      return;
+    }
+    if (url.endsWith("FaasService/WatchFaasFunctions")) {
+      const frames = state.faasFunctions.map((fn) =>
+        encodeConnectFrame({ eventType: 1, function: fn })
+      );
+      frames.push(encodeConnectEndFrame());
+      await route.fulfill({
+        status: 200,
+        headers: CORS_HEADERS,
+        contentType: "application/connect+json",
+        body: Buffer.concat(frames),
+      });
+      return;
+    }
+    if (url.endsWith("FaasService/CreateFaasFunction")) {
+      const fn = {
+        name: String(body.name ?? "echo-fn"),
+        image: String(body.image ?? "ghcr.io/ark-cloud-repo/faas-echo:v1"),
+        runtimeClassName: String(body.runtimeClassName ?? "kata"),
+        resolvedRuntimeHandler: "kata",
+        idleTtlSeconds: Number(body.idleTtlSeconds ?? 60),
+        maxConcurrency: Number(body.maxConcurrency ?? 10),
+        minReplicas: 0,
+        maxReplicas: 1,
+        phase: 1,
+        readyReplicas: 0,
+        desiredReplicas: 0,
+        activeRequests: 0,
+        coldStarts: "0",
+        coalescedWaits: "0",
+        endpoint: "",
+      };
+      state.faasFunctions = [...state.faasFunctions.filter((f) => f.name !== fn.name), fn];
+      await ok({ function: fn });
+      return;
+    }
+    if (url.endsWith("FaasService/DeleteFaasFunction")) {
+      const fnName = String(body.name ?? "");
+      state.faasFunctions = state.faasFunctions.filter((f) => f.name !== fnName);
+      await ok({});
+      return;
+    }
+    if (url.endsWith("FaasService/InvokeFaasFunction")) {
+      const fnName = String(body.name ?? "");
+      const fn = state.faasFunctions.find((f) => f.name === fnName);
+      if (fn) {
+        fn.phase = 3;
+        fn.readyReplicas = 1;
+        fn.desiredReplicas = 1;
+        fn.coldStarts = "1";
+      }
+      const respBody = Buffer.from(JSON.stringify({ ok: true, fn: fnName }), "utf-8").toString("base64");
+      await ok({
+        statusCode: 200,
+        body: respBody,
+        contentType: "application/json",
+        durationMs: 412,
+        coldStarted: true,
+      });
+      return;
+    }
+    if (url.endsWith("MigrationService/DiscoverSourceVms")) {
+      await ok({ vms: state.discoveredVms });
+      return;
+    }
+    if (url.endsWith("MigrationService/ListMigrations")) {
+      await ok({ jobs: state.migrationJobs });
+      return;
+    }
+    if (url.endsWith("MigrationService/WatchMigrations")) {
+      const frames = state.migrationJobs.map((job) =>
+        encodeConnectFrame({ eventType: 1, job })
+      );
+      frames.push(encodeConnectEndFrame());
+      await route.fulfill({
+        status: 200,
+        headers: CORS_HEADERS,
+        contentType: "application/connect+json",
+        body: Buffer.concat(frames),
+      });
+      return;
+    }
+    if (url.endsWith("MigrationService/StartMigration")) {
+      const job = {
+        id: `mig-${state.migrationJobs.length + 1}`,
+        name: String(body.targetVmName ?? "migrated-vm"),
+        tenantId: String(body.tenantId ?? "prod-core"),
+        provider: 1,
+        sourceEndpoint: "https://192.168.100.11:8006",
+        sourceNode: "epyc",
+        sourceVmId: String(body.sourceVmId ?? "2079"),
+        phase: 3,
+        phaseHistory: [1, 2, 3],
+        sourceVmUntouched: true,
+        readyForCutover: true,
+        vcpu: 2,
+        memoryMib: "2048",
+        targetStoragePool: String(body.targetStoragePool ?? "local-path"),
+        nicMappings: body.nicMappings ?? [],
+        disks: [
+          {
+            diskId: "scsi0",
+            sizeBytes: "1073741824",
+            scannedBytes: "1073741824",
+            transferredBytes: "536870912",
+            zeroChunksSkipped: "536870912",
+            targetDatavolume: "mig-dv-2079",
+            sha256Checksum: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            progressPct: 100,
+          },
+        ],
+        checkpointVersion: "3",
+        overallProgressPct: 100,
+      };
+      state.migrationJobs.push(job);
+      await ok({ job });
+      return;
+    }
+    if (url.endsWith("MigrationService/AdvanceMigrationCutover")) {
+      const job = state.migrationJobs.find((j) => j.id === body.id);
+      if (job) {
+        job.phase = 7;
+        job.phaseHistory = [1, 2, 3, 4, 5, 6, 7];
+        job.sourceVmUntouched = false;
+        job.readyForCutover = false;
+        job.checkpointVersion = "4";
+        job.cutoverRevisionId = "rev-cutover-1";
+      }
+      await ok({ job });
+      return;
+    }
+    if (url.endsWith("MigrationService/RollbackMigration")) {
+      const job = state.migrationJobs.find((j) => j.id === body.id);
+      if (job) {
+        job.phase = 8;
+        job.phaseHistory = [1, 2, 3, 8];
+        job.readyForCutover = false;
+        job.checkpointVersion = "4";
+      }
+      await ok({ job });
       return;
     }
 
@@ -6720,5 +7020,239 @@ describe("Phase 6 Glance Image Catalog UI E2E", () => {
     await expect(panel.getByTestId("locked-disk-_dev_sdm")).toBeVisible();
     await expect(panel.getByTestId("select-disk-_dev_sdm")).toHaveCount(0);
     expect(state.provisionNodeDiskCalls.length).toBe(0);
+  });
+});
+
+function createPhase7Plugins(activeIds: string[] = []): Array<Record<string, unknown>> {
+  const mkStatus = (id: string) => (activeIds.includes(id) ? 3 : 1);
+  return [
+    {
+      id: "ext-dns-dhcp",
+      displayName: "DNS / DHCP",
+      version: "1.5.0",
+      description: "CoreDNS, Kea, PowerDNS, and Technitium lease bridge",
+      status: mkStatus("ext-dns-dhcp"),
+      readyPods: activeIds.includes("ext-dns-dhcp") ? 1 : 0,
+      desiredPods: activeIds.includes("ext-dns-dhcp") ? 1 : 0,
+      activeEndpoint: activeIds.includes("ext-dns-dhcp") ? "http://ext-dns-dhcp.ark-plugins.svc:8091" : "",
+      configJson: JSON.stringify({ domain: "prod.ark.internal" }),
+      secretKeys: [{ key: "TECHNITIUM_TOKEN", configured: false, required: false }],
+      uiHooks: {
+        sidebarMenu: [{ id: "dns-dhcp", label: "DNS / DHCP", icon: "globe", routePath: "/extensions/dns-dhcp", order: 10 }],
+        inspectorTabs: [],
+        settingsSchemaJson: JSON.stringify({ properties: { domain: { type: "string" } } }),
+      },
+    },
+    {
+      id: "faas-kata",
+      displayName: "Kata FaaS",
+      version: "1.0.0",
+      description: "Scale-to-zero MicroVM functions",
+      status: mkStatus("faas-kata"),
+      readyPods: activeIds.includes("faas-kata") ? 1 : 0,
+      desiredPods: activeIds.includes("faas-kata") ? 1 : 0,
+      activeEndpoint: activeIds.includes("faas-kata") ? "http://faas-kata.ark-plugins.svc:8092" : "",
+      configJson: "{}",
+      secretKeys: [],
+      uiHooks: {
+        sidebarMenu: [{ id: "faas-kata", label: "Kata FaaS", icon: "zap", routePath: "/extensions/faas-kata", order: 20 }],
+        inspectorTabs: [],
+        settingsSchemaJson: "{}",
+      },
+    },
+    {
+      id: "ai-jev-mcp",
+      displayName: "Jev AI MCP",
+      version: "0.7.0",
+      description: "Gemini intent compiler",
+      status: mkStatus("ai-jev-mcp"),
+      readyPods: activeIds.includes("ai-jev-mcp") ? 1 : 0,
+      desiredPods: activeIds.includes("ai-jev-mcp") ? 1 : 0,
+      activeEndpoint: activeIds.includes("ai-jev-mcp") ? "http://ai-jev-mcp.ark-plugins.svc:8093/mcp" : "",
+      configJson: JSON.stringify({ model: "gemini-3.5-flash-lite" }),
+      secretKeys: [{ key: "GEMINI_API_KEY", configured: false, required: false }],
+      uiHooks: {
+        sidebarMenu: [{ id: "jev-assistant", label: "Jev AI", icon: "sparkles", routePath: "/extensions/jev", order: 30 }],
+        inspectorTabs: [],
+        settingsSchemaJson: JSON.stringify({ properties: { model: { type: "string" } } }),
+      },
+    },
+    {
+      id: "warm-migrator",
+      displayName: "Warm Migrator",
+      version: "0.2.0",
+      description: "Live VM migration engine",
+      status: mkStatus("warm-migrator"),
+      readyPods: activeIds.includes("warm-migrator") ? 1 : 0,
+      desiredPods: activeIds.includes("warm-migrator") ? 1 : 0,
+      activeEndpoint: activeIds.includes("warm-migrator") ? "http://warm-migrator.ark-plugins.svc:8094" : "",
+      configJson: "{}",
+      secretKeys: [{ key: "PVE_TOKEN_SECRET", configured: false, required: false }],
+      uiHooks: {
+        sidebarMenu: [{ id: "warm-migration", label: "Warm Migration", icon: "arrow-right-left", routePath: "/extensions/warm-migration", order: 40 }],
+        inspectorTabs: [],
+        settingsSchemaJson: "{}",
+      },
+    },
+  ];
+}
+
+describe("Ark Phase 7 Extensions UI", () => {
+  test("shows Catalog with zero active plugins, toggles plugins, saves write-only secrets, and rejects plaintext config", async ({
+    app,
+    screen,
+    browser,
+  }) => {
+    const state = createPhase5State();
+    state.plugins = createPhase7Plugins([]);
+    await mountPhase5Mocks(browser, state);
+    await app.open("/");
+
+    await screen.getByTestId("ext-nav-catalog").waitFor();
+    await screen.getByTestId("ext-nav-catalog").tap();
+    await screen.getByTestId("extensions-catalog-table").waitFor();
+
+    await expect(screen.getByTestId("plugin-row-ext-dns-dhcp")).toBeVisible();
+    await expect(screen.getByTestId("plugin-row-faas-kata")).toBeVisible();
+    await expect(screen.getByTestId("plugin-row-ai-jev-mcp")).toBeVisible();
+    await expect(screen.getByTestId("plugin-row-warm-migrator")).toBeVisible();
+    await expect(screen.getByTestId("ext-nav-jev-assistant")).toHaveCount(0);
+
+    await screen.getByTestId("plugin-toggle-ai-jev-mcp").tap();
+    await expect(screen.getByTestId("plugin-row-ai-jev-mcp")).toContainText("Active");
+    await expect(screen.getByTestId("ext-nav-jev-assistant")).toBeVisible();
+
+    await screen.getByTestId("plugin-settings-btn-ai-jev-mcp").tap();
+    await screen.getByTestId("plugin-settings-drawer").waitFor();
+    const secretVal = "synthetic-write-only-test-token-value";
+    await screen.getByTestId("plugin-secret-GEMINI_API_KEY").fill(secretVal);
+    await screen.getByTestId("plugin-save-settings-btn").tap();
+    await expect(screen.getByTestId("plugin-feedback-banner")).toContainText("Saved settings for ai-jev-mcp");
+    await expect(screen.getByTestId("plugin-settings-drawer")).toContainText("Configured");
+    const bodyText = await browser.evaluate(() => document.body.innerText);
+    expect(bodyText.includes(secretVal)).toBe(false);
+    expect((state.pluginConfigCalls[0]?.secretValues as Record<string, string>)?.GEMINI_API_KEY).toBe(secretVal);
+
+    state.failNextPluginConfigMessage = "plaintext secret rejected in config_json";
+    await screen.getByTestId("plugin-cfg-model").fill("api_key=plaintext");
+    await screen.getByTestId("plugin-save-settings-btn").tap();
+    await expect(screen.getByTestId("plugin-feedback-banner")).toContainText("plaintext secret rejected");
+    expect((state.pluginConfigCalls[1]?.secretValues as Record<string, string> | undefined)?.GEMINI_API_KEY).toBeUndefined();
+
+    await screen.getByTestId("plugin-toggle-ai-jev-mcp").tap();
+    await expect(screen.getByTestId("plugin-row-ai-jev-mcp")).toContainText("Disabled");
+
+    const greenNodes = await browser.evaluate(() => {
+      const violations: string[] = [];
+      const checkColor = (color: string) => {
+        const m = color.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
+        if (!m) return false;
+        const r = Number(m[1]);
+        const g = Number(m[2]);
+        const b = Number(m[3]);
+        return g > 140 && g > r + 25 && g > b + 20;
+      };
+      document.querySelectorAll("*").forEach((el) => {
+        const st = window.getComputedStyle(el);
+        if (checkColor(st.color) || checkColor(st.backgroundColor) || checkColor(st.borderColor)) {
+          violations.push(el.tagName);
+        }
+      });
+      return violations;
+    });
+    expect(greenNodes).toHaveLength(0);
+  });
+
+  test("renders DNS/DHCP target cards, leases, preview tabs, and triggers sync", async ({
+    app,
+    screen,
+    browser,
+  }) => {
+    const state = createPhase5State();
+    state.plugins = createPhase7Plugins(["ext-dns-dhcp"]);
+    await mountPhase5Mocks(browser, state);
+    await app.open("/");
+
+    await screen.getByTestId("ext-nav-dns-dhcp").tap();
+    await expect(screen.getByText("vm-db-primary-01.prod.ark.internal")).toBeVisible();
+    await expect(screen.getByText("10.20.1.10")).toBeVisible();
+
+    await screen.getByTestId("dns-preview-tab-kea").tap();
+    await expect(screen.getByText(/Dhcp4/)).toBeVisible();
+    await screen.getByTestId("dns-preview-tab-powerdns").tap();
+    await expect(screen.getByText(/"rrsets":/)).toBeVisible();
+    await screen.getByTestId("dns-preview-tab-coredns").tap();
+    await expect(screen.getByText(/\$ORIGIN prod\.ark\.internal\./)).toBeVisible();
+
+    await screen.getByTestId("dns-sync-now-btn").tap();
+    await expect(screen.getByText(/Synced 1 lease\(s\)/)).toBeVisible();
+    expect(state.dnsSyncCalls.length).toBe(1);
+  });
+
+  test("creates a Kata FaaS function and performs cold-start 0 to 1 invoke", async ({
+    app,
+    screen,
+    browser,
+  }) => {
+    const state = createPhase5State();
+    state.plugins = createPhase7Plugins(["faas-kata"]);
+    await mountPhase5Mocks(browser, state);
+    await app.open("/");
+
+    await screen.getByTestId("ext-nav-faas-kata").tap();
+    await screen.getByTestId("faas-new-btn").tap();
+    await screen.getByTestId("faas-name-input").fill("resize-fn");
+    await screen.getByTestId("faas-create-submit-btn").tap();
+
+    await expect(screen.getByRole("cell", "resize-fn")).toBeVisible();
+    await expect(screen.getByText("Idle (0/1)")).toBeVisible();
+
+    await screen.getByTestId("faas-invoke-btn").tap();
+    await expect(screen.getByTestId("faas-invoke-latency")).toContainText("Cold start 0 → 1");
+    await expect(screen.getByTestId("faas-invoke-panel")).toContainText("resize-fn");
+  });
+
+  test("discovers VM, starts warm migration, supports pre-cutover rollback, and disables rollback after cutover", async ({
+    app,
+    screen,
+    browser,
+  }) => {
+    const state = createPhase5State();
+    state.plugins = createPhase7Plugins(["warm-migrator"]);
+    state.discoveredVms = [
+      {
+        sourceVmId: "2079",
+        name: "tiny-2079",
+        nodeName: "epyc",
+        powerState: "running",
+        vcpu: 2,
+        memoryMib: "2048",
+        guestOs: 1,
+        firmware: "ovmf",
+        disks: [{ diskId: "scsi0", storage: "local-lvm", volumeId: "vm-2079-disk-0", sizeBytes: "1073741824", format: "raw", bootable: true }],
+        nics: [{ interfaceName: "net0", model: "virtio", macAddress: "bc:24:11:aa:bb:cc", sourceNetwork: "vmbr1", vlanId: 200, detectedIps: ["10.20.1.90"] }],
+      },
+    ];
+    await mountPhase5Mocks(browser, state);
+    await app.open("/");
+
+    await screen.getByTestId("ext-nav-warm-migration").tap();
+    await screen.getByTestId("mig-discover-btn").tap();
+    await expect(screen.getByText("tiny-2079 (2079)")).toBeVisible();
+
+    await screen.getByTestId("mig-start-btn").tap();
+    await expect(screen.getByTestId("mig-pipeline")).toContainText("DeltaSync");
+    await expect(screen.getByTestId("mig-rollback-btn")).toBeEnabled();
+    await expect(screen.getByTestId("mig-cutover-btn")).toBeEnabled();
+
+    await screen.getByTestId("mig-cutover-btn").tap();
+    await expect(screen.getByTestId("mig-pipeline")).toContainText("Completed");
+    await expect(screen.getByTestId("mig-rollback-btn")).toBeDisabled();
+
+    await screen.getByText("tiny-2079 (2079)").tap();
+    await screen.getByTestId("mig-start-btn").tap();
+    await expect(screen.getByTestId("mig-rollback-btn")).toBeEnabled();
+    await screen.getByTestId("mig-rollback-btn").tap();
+    await expect(screen.getByTestId("mig-pipeline")).toContainText("RolledBack");
   });
 });
