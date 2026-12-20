@@ -205,7 +205,10 @@ export function KataFaasView() {
         ) : null}
 
         {error ? (
-          <div className="rounded-[4px] border border-[#f43f5e] bg-[#18181b] px-3 py-2 text-[12px] text-[#f43f5e]">
+          <div
+            data-testid="faas-error-banner"
+            className="rounded-[4px] border border-[#f43f5e] bg-[#18181b] px-3 py-2 text-[12px] text-[#f43f5e]"
+          >
             {error}
           </div>
         ) : null}
@@ -326,9 +329,10 @@ export function KataFaasView() {
                       <td onClick={(ev) => ev.stopPropagation()}>
                         <button
                           type="button"
+                          disabled={busy}
                           aria-label={`Delete ${fn.name}`}
                           onClick={() => void handleDelete(fn.name)}
-                          className="rounded-[4px] border border-[#27272a] bg-[#09090b] p-1 text-[#a1a1aa] hover:text-[#f43f5e]"
+                          className="rounded-[4px] border border-[#27272a] bg-[#09090b] p-1 text-[#a1a1aa] hover:text-[#f43f5e] disabled:opacity-40"
                         >
                           <Trash2 className="h-3.5 w-3.5" />
                         </button>

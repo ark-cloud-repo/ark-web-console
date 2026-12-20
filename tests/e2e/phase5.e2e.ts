@@ -115,6 +115,8 @@ interface Phase5MockState {
   plugins: Array<Record<string, unknown>>;
   pluginConfigCalls: Array<Record<string, unknown>>;
   failNextPluginConfigMessage: string;
+  failNextTracePacketMessage: string;
+  topologyWorkloadStatus?: string;
   dnsSyncCalls: Array<Record<string, unknown>>;
   faasFunctions: Array<Record<string, unknown>>;
   discoveredVms: Array<Record<string, unknown>>;
@@ -365,6 +367,7 @@ function createPhase5State(): Phase5MockState {
     plugins: [],
     pluginConfigCalls: [],
     failNextPluginConfigMessage: "",
+    failNextTracePacketMessage: "",
     dnsSyncCalls: [],
     faasFunctions: [],
     discoveredVms: [],
@@ -778,7 +781,7 @@ async function mountPhase5Mocks(browser: Browser, state: Phase5MockState) {
               label: String(w.name),
               primaryAddr: nic?.ipAddress ?? "",
               secondaryAddr: String(w.nodeName),
-              status: "running",
+              status: state.topologyWorkloadStatus ?? "running",
               metadata: {},
               relations: { vpcId: defaultVpcId, subnetId: nic?.subnetId ?? defaultSubId },
             };
@@ -1650,8 +1653,11 @@ async function mountPhase5Mocks(browser: Browser, state: Phase5MockState) {
       if (delayMs > 0) {
         await new Promise((resolve) => setTimeout(resolve, delayMs));
       }
+      const filterTenant = String(body.tenantId ?? "");
       await ok({
-        events: state.activities.filter((a) => String(a.tenantId || "prod-core") === reqTenant),
+        events: filterTenant
+          ? state.activities.filter((a) => String(a.tenantId || "prod-core") === filterTenant)
+          : state.activities,
       });
       return;
     }
@@ -1728,6 +1734,17 @@ async function mountPhase5Mocks(browser: Browser, state: Phase5MockState) {
       return;
     }
     if (url.endsWith("NetworkDiagnosticsService/TracePacket")) {
+      if (state.failNextTracePacketMessage) {
+        const msg = state.failNextTracePacketMessage;
+        state.failNextTracePacketMessage = "";
+        await route.fulfill({
+          status: 400,
+          headers: CORS_HEADERS,
+          contentType: "application/json",
+          body: JSON.stringify({ code: "invalid_argument", message: msg }),
+        });
+        return;
+      }
       await ok({
         finalVerdict: 1,
         summary: "tcp/5432 ALLOW via lr-vpc-prod (2 ACL hits)",
@@ -7263,5 +7280,58 @@ describe("Ark Phase 7 Extensions UI", () => {
     await screen.getByTestId("mig-provider-select").selectOption({ label: "Direct NBD" });
     await expect(screen.getByTestId("mig-direct-nbd-panel")).toBeVisible();
     await expect(screen.getByTestId("mig-start-btn")).toBeEnabled();
+  });
+
+  test("supports fractional RAM, formats Patch-Bay status and right-panel trace errors, and shows global plugin release activity", async ({
+    app,
+    screen,
+    browser,
+  }) => {
+    const state = createPhase5State();
+    state.plugins = createPhase7Plugins(["ai-jev-mcp"]);
+    state.activities = [
+      {
+        id: "act-plugin-global-1",
+        tenantId: "ark-plugins",
+        revisionId: "rev-plug-1",
+        title: "Enable ai-jev-mcp",
+        actor: "admin",
+        status: 1,
+        timestampUnix: "1766200000",
+        actions: [
+          {
+            actionType: 10,
+            targetKind: "Plugin",
+            targetName: "ai-jev-mcp",
+            stateLabel: "Synced",
+          },
+        ],
+      },
+    ];
+    state.failNextTracePacketMessage = 'invalid source IP "": ParseAddr("")';
+    state.topologyWorkloadStatus = "WORKLOAD_STATUS_RUNNING";
+    await mountPhase5Mocks(browser, state);
+    await app.open("/");
+
+    await screen.getByRole("button", "New Workload").tap();
+    await screen.getByLabel("Workload Name").fill("vm-micro-01");
+    await screen.getByLabel("RAM (GiB)").fill("0.25");
+    await screen.getByRole("button", "Commit & Deploy").tap();
+    await expect(screen.getByTestId("create-workload-drawer")).toHaveCount(0);
+    const committedOps = state.lastCommitPayload?.operations as Array<Record<string, unknown>> | undefined;
+    expect(Number((committedOps?.[0]?.spec as Record<string, unknown> | undefined)?.memory_mib)).toBe(256);
+
+    await screen.getByRole("button", { name: /Networks/ }).tap();
+    await screen.getByTestId("networks-tab-patchbay").tap();
+    await screen.getByTestId("topo-node-wl-api-01").waitFor();
+    await expect(screen.getByTestId("topo-node-wl-api-01")).toContainText("Running");
+    await expect(screen.getByTestId("topo-node-wl-api-01")).not.toContainText("WORKLOAD_STATUS_RUNNING");
+    await screen.getByTestId("run-trace-btn").tap();
+    await expect(screen.getByTestId("ovn-trace-panel")).toContainText('invalid source IP ""');
+    await expect(screen.getByTestId("ovn-trace-error")).toBeVisible();
+
+    await screen.getByTestId("ext-nav-catalog").tap();
+    await expect(screen.getByText("ai-jev-mcp")).toBeVisible();
+    await expect(screen.getByText("Enable ai-jev-mcp")).toBeVisible();
   });
 });

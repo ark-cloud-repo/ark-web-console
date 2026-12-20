@@ -65,6 +65,12 @@ function pickDefaultSubnetId(
   return subnets[0]?.id ?? "";
 }
 
+function parseRamMib(raw: string): number {
+  const parsed = Number.parseFloat(raw);
+  if (!Number.isFinite(parsed) || parsed <= 0) return 1024;
+  return Math.max(128, Math.round(parsed * 1024));
+}
+
 export function CreateWorkloadDrawer() {
   const open = useClusterStore((s) => s.createWorkloadOpen);
   const setOpen = useClusterStore((s) => s.setCreateWorkloadOpen);
@@ -276,7 +282,7 @@ export function CreateWorkloadDrawer() {
     const targetTenant = tenantOverride ?? activeTenant;
     const selectedSubnet = subnets.find((s) => s.id === subnetId);
     const vcpuNum = Number.parseInt(vcpu, 10) || 1;
-    const memoryMib = (Number.parseInt(ramGib, 10) || 1) * 1024;
+    const memoryMib = parseRamMib(ramGib);
     const trimmedNode = targetNode.trim();
     const useCatalog =
       kind === ResourceKind.VIRTUAL_MACHINE &&
@@ -463,7 +469,7 @@ export function CreateWorkloadDrawer() {
     const submittedSubnetId = subnetId;
     const submittedStaticIp = staticIp.trim();
     const submittedVcpu = Number.parseInt(vcpu, 10) || 1;
-    const submittedMemoryMib = BigInt((Number.parseInt(ramGib, 10) || 1) * 1024);
+    const submittedMemoryMib = BigInt(parseRamMib(ramGib));
     const submittedSubnetVlan = selectedDrawerSubnet?.vlanId ?? 0;
     const submittedUseCatalog =
       imageSourceMode === "catalog" && selectedCatalogImage !== undefined;
@@ -857,7 +863,8 @@ export function CreateWorkloadDrawer() {
                 id="wl-ram"
                 name="ramGib"
                 type="number"
-                min={1}
+                min={0.125}
+                step="0.125"
                 max={512}
                 required
                 aria-label="RAM GiB"

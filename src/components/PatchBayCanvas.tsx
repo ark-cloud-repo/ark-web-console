@@ -59,6 +59,16 @@ function nodeAccentColor(kind: string, verdict?: TraceVerdict): string {
   return "#38bdf8";
 }
 
+function formatTopologyStatus(status: string): string {
+  const s = (status || "").trim();
+  if (!s) return "active";
+  if (s.startsWith("WORKLOAD_STATUS_")) {
+    const tail = s.slice("WORKLOAD_STATUS_".length).toLowerCase();
+    return tail.charAt(0).toUpperCase() + tail.slice(1);
+  }
+  return s;
+}
+
 function ArkTopologyNodeCard({ data }: NodeProps<Node<ArkFlowNodeData>>) {
   const raw = data.raw;
   const accent = nodeAccentColor(raw.kind, data.highlightedVerdict);
@@ -96,7 +106,7 @@ function ArkTopologyNodeCard({ data }: NodeProps<Node<ArkFlowNodeData>>) {
         >
           {raw.kind}
         </span>
-        <span className="mono-telemetry text-[10px] text-[#a1a1aa]">{raw.status || "active"}</span>
+        <span className="mono-telemetry text-[10px] text-[#a1a1aa]">{formatTopologyStatus(raw.status)}</span>
       </div>
       <div className="mt-1 text-[12px] font-semibold text-[#fafafa]">{raw.label}</div>
       {raw.primaryAddr ? (
@@ -207,6 +217,7 @@ export function PatchBayCanvas() {
   const [rewireSubnetId, setRewireSubnetId] = useState("");
   const [rewiring, setRewiring] = useState(false);
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+  const [traceError, setTraceError] = useState<string | null>(null);
 
   const selectedRewireWorkload = useMemo(
     () => tenantWorkloads.find((w) => w.id === rewireWlId) ?? null,
@@ -623,7 +634,7 @@ export function PatchBayCanvas() {
       activeTenantRef.current !== reqTenant;
 
     setTracing(true);
-    setFeedback(null);
+    setTraceError(null);
     try {
       const dstWl = tenantWorkloads.find((w) => w.id === traceDstId);
       const res = await networkDiagnosticsClient.tracePacket(
@@ -642,10 +653,7 @@ export function PatchBayCanvas() {
       setTraceResult(res);
     } catch (err) {
       if (isStale()) return;
-      setFeedback({
-        ok: false,
-        text: err instanceof Error ? err.message : "Packet trace failed",
-      });
+      setTraceError(err instanceof Error ? err.message : "Packet trace failed");
     } finally {
       if (
         traceAbortRef.current === controller &&
@@ -899,6 +907,15 @@ export function PatchBayCanvas() {
             </button>
           </div>
         </div>
+
+        {traceError ? (
+          <div
+            data-testid="ovn-trace-error"
+            className="mono-telemetry rounded-[4px] border border-[#f43f5e]/50 bg-[#f43f5e]/10 px-3 py-2 text-[11px] text-[#f43f5e]"
+          >
+            {traceError}
+          </div>
+        ) : null}
 
         {traceResult && finalVerdict ? (
           <div
