@@ -106,6 +106,7 @@ export interface ClusterState {
   setLaunchImagePresetId: (imageId: string | null) => void;
   upsertCatalogImage: (img: CatalogImage) => void;
   removeCatalogImage: (imageId: string) => void;
+  upsertPlugin: (plugin: PluginManifest) => void;
   upsertStorageBackend: (backend: StorageBackend) => void;
   upsertStoragePool: (pool: StoragePool) => void;
   removeStoragePool: (poolName: string) => void;
@@ -331,6 +332,15 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
     set((state) => ({
       images: state.images.filter((cur) => cur.id !== imageId),
     })),
+  upsertPlugin: (plugin) =>
+    set((state) => {
+      const exists = state.plugins.some((cur) => cur.id === plugin.id);
+      const next = exists
+        ? state.plugins.map((cur) => (cur.id === plugin.id ? plugin : cur))
+        : [...state.plugins, plugin];
+      next.sort((a, b) => a.id.localeCompare(b.id));
+      return { plugins: next };
+    }),
   upsertStorageBackend: (backend) =>
     set((state) => {
       const exists = state.storageBackends.some((cur) => cur.id === backend.id);
@@ -1089,11 +1099,65 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
       }
     };
 
+    const runPluginStream = async () => {
+      while (!controller.signal.aborted) {
+        if (get().authRequired) {
+          await new Promise((resolve) => setTimeout(resolve, 3000));
+          continue;
+        }
+        const startEpoch = get().sessionEpoch;
+        try {
+          let pendingPlugins: PluginManifest[] | null = null;
+          const flushPlugins = () => {
+            if (pendingPlugins === null) return;
+            const next = [...pendingPlugins].sort((a, b) => a.id.localeCompare(b.id));
+            pendingPlugins = null;
+            set((state) => {
+              if (state.sessionEpoch !== startEpoch || state.authRequired) return state;
+              return { plugins: next };
+            });
+          };
+          for await (const msg of pluginClient.watchPlugins({}, { signal: controller.signal })) {
+            if (
+              controller.signal.aborted ||
+              get().sessionEpoch !== startEpoch ||
+              get().authRequired
+            ) {
+              break;
+            }
+            if (msg.eventType === WatchEventType.SNAPSHOT) {
+              if (pendingPlugins === null) pendingPlugins = [];
+              if (msg.plugin) pendingPlugins.push(msg.plugin);
+              continue;
+            }
+            if (pendingPlugins !== null) flushPlugins();
+            if (msg.plugin) {
+              const incoming = msg.plugin;
+              set((state) => {
+                if (state.sessionEpoch !== startEpoch || state.authRequired) return state;
+                const exists = state.plugins.some((p) => p.id === incoming.id);
+                const next = exists
+                  ? state.plugins.map((p) => (p.id === incoming.id ? incoming : p))
+                  : [...state.plugins, incoming];
+                next.sort((a, b) => a.id.localeCompare(b.id));
+                return { plugins: next };
+              });
+            }
+          }
+          if (pendingPlugins !== null) flushPlugins();
+        } catch {
+          if (controller.signal.aborted) break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 3000));
+      }
+    };
+
     void runWorkloadStream();
     void runImageStream();
     void runStorageBackendStream();
     void runNodeDiskStream();
     void runActivityStream();
+    void runPluginStream();
 
     return () => {
       controller.abort();
