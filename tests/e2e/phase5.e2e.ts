@@ -7237,9 +7237,14 @@ describe("Ark Phase 7 Extensions UI", () => {
     await app.open("/");
 
     await screen.getByTestId("ext-nav-warm-migration").tap();
+    await expect(screen.getByTestId("mig-provider-select")).not.toContainText("VMware");
+    await expect(screen.getByTestId("mig-provider-select")).not.toContainText("OpenStack");
     await screen.getByTestId("mig-discover-btn").tap();
     await expect(screen.getByText("tiny-2079 (2079)")).toBeVisible();
+    await expect(screen.getByTestId("mig-start-btn")).toBeDisabled();
 
+    await screen.getByTestId("mig-nbd-uri-input").fill("nbd://192.168.100.11:10809/vm-2079-scsi0");
+    await expect(screen.getByTestId("mig-start-btn")).toBeEnabled();
     await screen.getByTestId("mig-start-btn").tap();
     await expect(screen.getByTestId("mig-pipeline")).toContainText("DeltaSync");
     await expect(screen.getByTestId("mig-rollback-btn")).toBeEnabled();
@@ -7254,5 +7259,9 @@ describe("Ark Phase 7 Extensions UI", () => {
     await expect(screen.getByTestId("mig-rollback-btn")).toBeEnabled();
     await screen.getByTestId("mig-rollback-btn").tap();
     await expect(screen.getByTestId("mig-pipeline")).toContainText("RolledBack");
+
+    await screen.getByTestId("mig-provider-select").selectOption({ label: "Direct NBD" });
+    await expect(screen.getByTestId("mig-direct-nbd-panel")).toBeVisible();
+    await expect(screen.getByTestId("mig-start-btn")).toBeEnabled();
   });
 });

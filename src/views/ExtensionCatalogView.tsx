@@ -570,17 +570,31 @@ export function ExtensionCatalogView({ initialSelectedId }: ExtensionCatalogView
                       {sec.configured ? "Configured" : "Unset"}
                     </span>
                   </div>
-                  <input
-                    type="password"
-                    autoComplete="new-password"
-                    data-testid={`plugin-secret-${sec.key}`}
-                    placeholder="Enter replacement"
-                    value={secretDraft[sec.key] ?? ""}
-                    onChange={(ev) =>
-                      setSecretDraft((prev) => ({ ...prev, [sec.key]: ev.target.value }))
-                    }
-                    className="mono-telemetry h-8 w-full rounded-[4px] border border-[#27272a] bg-[#09090b] px-2 text-[12px] text-[#fafafa] placeholder:text-[#71717a]"
-                  />
+                  {sec.key.endsWith("_PEM") ? (
+                    <textarea
+                      rows={3}
+                      autoComplete="off"
+                      data-testid={`plugin-secret-${sec.key}`}
+                      placeholder="Paste PEM certificate (write-only)"
+                      value={secretDraft[sec.key] ?? ""}
+                      onChange={(ev) =>
+                        setSecretDraft((prev) => ({ ...prev, [sec.key]: ev.target.value }))
+                      }
+                      className="mono-telemetry w-full rounded-[4px] border border-[#27272a] bg-[#09090b] px-2 py-1.5 text-[11px] text-[#fafafa] placeholder:text-[#71717a]"
+                    />
+                  ) : (
+                    <input
+                      type="password"
+                      autoComplete="new-password"
+                      data-testid={`plugin-secret-${sec.key}`}
+                      placeholder="Enter replacement"
+                      value={secretDraft[sec.key] ?? ""}
+                      onChange={(ev) =>
+                        setSecretDraft((prev) => ({ ...prev, [sec.key]: ev.target.value }))
+                      }
+                      className="mono-telemetry h-8 w-full rounded-[4px] border border-[#27272a] bg-[#09090b] px-2 text-[12px] text-[#fafafa] placeholder:text-[#71717a]"
+                    />
+                  )}
                   {sec.configured && !sec.required ? (
                     <label className="flex items-center gap-1.5 text-[10px] text-[#a1a1aa]">
                       <input

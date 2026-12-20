@@ -76,13 +76,30 @@ export function WarmMigrationView() {
   const [staticIp, setStaticIp] = useState("");
   const [targetPool, setTargetPool] = useState("");
   const [nbdPullUri, setNbdPullUri] = useState("");
+  const [directMac, setDirectMac] = useState("");
   const [skipVirtio, setSkipVirtio] = useState(true);
+  const [discoveredNeedsTokenReentry, setDiscoveredNeedsTokenReentry] = useState(false);
 
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
 
   const plugin = plugins.find((p) => p.id === "warm-migrator");
   const isActive = plugin?.status === PluginStatus.ACTIVE;
+  const isDirectNbd = provider === MigrationProvider.NBD;
+  const trimmedNbdUri = nbdPullUri.trim();
+  const nbdIsTlsUnsupported = trimmedNbdUri.startsWith("nbds://") || trimmedNbdUri.startsWith("nbds+unix://");
+  const nbdValid = trimmedNbdUri.startsWith("nbd://") && !nbdIsTlsUnsupported;
+  const multiDiskUnsupported = !isDirectNbd && Boolean(selectedDiscovered && selectedDiscovered.disks.length > 1);
+  const directCredsMissing =
+    !isDirectNbd && !useStoredSecret && (!tokenId.trim() || !tokenSecret.trim());
+  const canStart = Boolean(
+    isActive &&
+      !busy &&
+      targetVmName.trim() &&
+      nbdValid &&
+      !multiDiskUnsupported &&
+      (isDirectNbd || (selectedDiscovered && !directCredsMissing))
+  );
 
   useEffect(() => {
     setTargetTenant(activeTenant);
@@ -152,12 +169,12 @@ export function WarmMigrationView() {
       const res = await migrationClient.discoverSourceVms({
         source: {
           provider,
-          endpointUrl: endpointUrl.trim(),
+          endpointUrl: useStoredSecret ? "" : endpointUrl.trim(),
           nodeName: nodeName.trim(),
           useStoredPluginSecret: useStoredSecret,
           tokenId: useStoredSecret ? "" : tokenId.trim(),
           tokenSecret: useStoredSecret ? "" : tokenSecret.trim(),
-          tlsFingerprintSha256: tlsFingerprint.trim(),
+          tlsFingerprintSha256: useStoredSecret ? "" : tlsFingerprint.trim(),
           allowPrivateLan,
         },
       });
@@ -166,7 +183,12 @@ export function WarmMigrationView() {
         setSelectedDiscovered(res.vms[0]);
         setTargetVmName(res.vms[0].name.toLowerCase().replace(/[^a-z0-9-]+/g, "-"));
       }
-      setTokenSecret("");
+      if (!useStoredSecret) {
+        setTokenSecret("");
+        setDiscoveredNeedsTokenReentry(true);
+      } else {
+        setDiscoveredNeedsTokenReentry(false);
+      }
       setFeedback({ kind: "ok", text: `Discovered ${res.vms.length} VM(s)` });
     } catch (err) {
       setFeedback({
@@ -179,29 +201,23 @@ export function WarmMigrationView() {
   };
 
   const handleStart = async () => {
-    if (!selectedDiscovered) return;
+    if (!canStart) return;
     setBusy(true);
     setFeedback(null);
     try {
-      const nic = selectedDiscovered.nics[0];
-      const res = await migrationClient.startMigration({
-        tenantId: targetTenant,
-        targetVmName: targetVmName.trim(),
-        sourceVmId: selectedDiscovered.sourceVmId,
-        targetStoragePool: targetPool,
-        skipVirtioInject: skipVirtio,
-        nbdPullUris: nbdPullUri.trim() ? [nbdPullUri.trim()] : [],
-        source: {
-          provider,
-          endpointUrl: endpointUrl.trim(),
-          nodeName: nodeName.trim() || selectedDiscovered.nodeName,
-          useStoredPluginSecret: useStoredSecret,
-          tokenId: useStoredSecret ? "" : tokenId.trim(),
-          tokenSecret: useStoredSecret ? "" : tokenSecret.trim(),
-          tlsFingerprintSha256: tlsFingerprint.trim(),
-          allowPrivateLan,
-        },
-        nicMappings: nic
+      const nic = isDirectNbd ? null : selectedDiscovered?.nics[0] ?? null;
+      const nicMappings = isDirectNbd
+        ? targetSubnetId || staticIp.trim() || directMac.trim()
+          ? [
+              {
+                sourceInterface: "net0",
+                macAddress: directMac.trim(),
+                targetSubnetId,
+                staticIp: staticIp.trim(),
+              },
+            ]
+          : []
+        : nic
           ? [
               {
                 sourceInterface: nic.interfaceName,
@@ -210,9 +226,39 @@ export function WarmMigrationView() {
                 staticIp: staticIp.trim(),
               },
             ]
-          : [],
+          : [];
+      const res = await migrationClient.startMigration({
+        tenantId: targetTenant,
+        targetVmName: targetVmName.trim(),
+        sourceVmId: isDirectNbd ? "" : (selectedDiscovered?.sourceVmId ?? ""),
+        targetStoragePool: targetPool,
+        skipVirtioInject: skipVirtio,
+        nbdPullUris: [trimmedNbdUri],
+        source: isDirectNbd
+          ? {
+              provider: MigrationProvider.NBD,
+              endpointUrl: "",
+              nodeName: "",
+              useStoredPluginSecret: false,
+              tokenId: "",
+              tokenSecret: "",
+              tlsFingerprintSha256: "",
+              allowPrivateLan,
+            }
+          : {
+              provider,
+              endpointUrl: useStoredSecret ? "" : endpointUrl.trim(),
+              nodeName: nodeName.trim() || (selectedDiscovered?.nodeName ?? ""),
+              useStoredPluginSecret: useStoredSecret,
+              tokenId: useStoredSecret ? "" : tokenId.trim(),
+              tokenSecret: useStoredSecret ? "" : tokenSecret.trim(),
+              tlsFingerprintSha256: useStoredSecret ? "" : tlsFingerprint.trim(),
+              allowPrivateLan,
+            },
+        nicMappings,
       });
       setTokenSecret("");
+      setDiscoveredNeedsTokenReentry(false);
       if (res.job) {
         const started = res.job;
         setJobs((prev) => [...prev.filter((j) => j.id !== started.id), started]);
@@ -325,139 +371,191 @@ export function WarmMigrationView() {
 
         <div className="rounded-[4px] border border-[#27272a] bg-[#18181b]">
           <div className="flex items-center justify-between border-b border-[#27272a] px-3 py-2">
-            <span className="text-[12px] font-medium text-[#fafafa]">Source inventory</span>
+            <span className="text-[12px] font-medium text-[#fafafa]">
+              {isDirectNbd ? "Direct NBD source" : "Source inventory"}
+            </span>
             <div className="flex items-center gap-2">
               <select
+                data-testid="mig-provider-select"
                 value={provider}
-                onChange={(ev) => setProvider(Number(ev.target.value) as MigrationProvider)}
+                onChange={(ev) => {
+                  const next = Number(ev.target.value) as MigrationProvider;
+                  setProvider(next);
+                  setSelectedDiscovered(null);
+                  setDiscovered([]);
+                  setDiscoveredNeedsTokenReentry(false);
+                }}
                 className="h-7 rounded-[4px] border border-[#27272a] bg-[#09090b] px-2 text-[11px] text-[#fafafa]"
               >
                 <option value={MigrationProvider.PROXMOX}>Proxmox VE</option>
-                <option value={MigrationProvider.VMWARE}>VMware vSphere</option>
-                <option value={MigrationProvider.OPENSTACK}>OpenStack</option>
-                <option value={MigrationProvider.NBD}>NBD</option>
+                <option value={MigrationProvider.NBD}>Direct NBD</option>
               </select>
-              <button
-                type="button"
-                data-testid="mig-discover-btn"
-                disabled={!isActive || busy}
-                onClick={() => void handleDiscover()}
-                className="rounded-[4px] bg-[#8b5cf6] px-3 py-1 text-[11px] font-medium text-[#fafafa] hover:bg-[#a78bfa] disabled:opacity-40"
-              >
-                Discover VMs
-              </button>
+              {!isDirectNbd ? (
+                <button
+                  type="button"
+                  data-testid="mig-discover-btn"
+                  disabled={!isActive || busy || (!useStoredSecret && (!tokenId.trim() || !tokenSecret.trim()))}
+                  onClick={() => void handleDiscover()}
+                  className="rounded-[4px] bg-[#8b5cf6] px-3 py-1 text-[11px] font-medium text-[#fafafa] hover:bg-[#a78bfa] disabled:opacity-40"
+                >
+                  Discover VMs
+                </button>
+              ) : null}
             </div>
           </div>
-          <div className="grid grid-cols-3 gap-2 border-b border-[#27272a] p-3 text-[11px]">
-            <input
-              type="text"
-              placeholder="https://192.168.100.11:8006"
-              value={endpointUrl}
-              onChange={(ev) => setEndpointUrl(ev.target.value)}
-              className="mono-telemetry col-span-2 h-8 rounded-[4px] border border-[#27272a] bg-[#09090b] px-2 text-[#fafafa]"
-            />
-            <input
-              type="text"
-              placeholder="node (e.g. epyc)"
-              value={nodeName}
-              onChange={(ev) => setNodeName(ev.target.value)}
-              className="mono-telemetry h-8 rounded-[4px] border border-[#27272a] bg-[#09090b] px-2 text-[#fafafa]"
-            />
-            <label className="flex items-center gap-1.5 text-[#a1a1aa]">
-              <input
-                type="checkbox"
-                checked={useStoredSecret}
-                onChange={(ev) => setUseStoredSecret(ev.target.checked)}
-              />
-              Use stored plugin secret
-            </label>
-            <label className="flex items-center gap-1.5 text-[#a1a1aa]">
-              <input
-                type="checkbox"
-                checked={allowPrivateLan}
-                onChange={(ev) => setAllowPrivateLan(ev.target.checked)}
-              />
-              Allow Private LAN
-            </label>
-            <input
-              type="text"
-              placeholder="TLS SHA-256 fingerprint (optional)"
-              value={tlsFingerprint}
-              onChange={(ev) => setTlsFingerprint(ev.target.value)}
-              className="mono-telemetry h-7 rounded-[4px] border border-[#27272a] bg-[#09090b] px-2 text-[#fafafa]"
-            />
-            {!useStoredSecret ? (
-              <>
+          {isDirectNbd ? (
+            <div className="space-y-2 p-3 text-[11px] text-[#a1a1aa]" data-testid="mig-direct-nbd-panel">
+              <p>
+                Pull a disk directly from an existing TCP NBD export without hypervisor discovery. Quiesce the source guest externally before cutover.
+              </p>
+              <div className="grid grid-cols-2 gap-2">
+                <label className="flex items-center gap-1.5 text-[#a1a1aa]">
+                  <input
+                    type="checkbox"
+                    checked={allowPrivateLan}
+                    onChange={(ev) => setAllowPrivateLan(ev.target.checked)}
+                  />
+                  Allow Private LAN
+                </label>
                 <input
                   type="text"
-                  placeholder="PVE Token ID"
-                  value={tokenId}
-                  onChange={(ev) => setTokenId(ev.target.value)}
+                  placeholder="MAC address (optional)"
+                  value={directMac}
+                  onChange={(ev) => setDirectMac(ev.target.value)}
                   className="mono-telemetry h-8 rounded-[4px] border border-[#27272a] bg-[#09090b] px-2 text-[#fafafa]"
                 />
+              </div>
+            </div>
+          ) : (
+            <>
+              <div className="grid grid-cols-3 gap-2 border-b border-[#27272a] p-3 text-[11px]">
                 <input
-                  type="password"
-                  autoComplete="new-password"
-                  placeholder="PVE Token Secret (write-only)"
-                  value={tokenSecret}
-                  onChange={(ev) => setTokenSecret(ev.target.value)}
-                  className="mono-telemetry col-span-2 h-8 rounded-[4px] border border-[#27272a] bg-[#09090b] px-2 text-[#fafafa]"
+                  type="text"
+                  disabled={useStoredSecret}
+                  placeholder={useStoredSecret ? "Pinned by warm-migrator plugin secret" : "https://192.168.100.11:8006"}
+                  value={useStoredSecret ? "" : endpointUrl}
+                  onChange={(ev) => setEndpointUrl(ev.target.value)}
+                  className="mono-telemetry col-span-2 h-8 rounded-[4px] border border-[#27272a] bg-[#09090b] px-2 text-[#fafafa] disabled:opacity-50"
                 />
-              </>
-            ) : null}
-          </div>
-          <table className="ark-table">
-            <thead>
-              <tr>
-                <th scope="col">VM</th>
-                <th scope="col">State</th>
-                <th scope="col">vCPU</th>
-                <th scope="col">Memory</th>
-                <th scope="col">Disk</th>
-                <th scope="col">MAC</th>
-              </tr>
-            </thead>
-            <tbody>
-              {discovered.length === 0 ? (
-                <tr>
-                  <td colSpan={6} className="py-4 text-center text-[11px] text-[#71717a]">
-                    Run Discover VMs to inspect source hypervisor inventory.
-                  </td>
-                </tr>
-              ) : (
-                discovered.map((vm) => {
-                  const selected = selectedDiscovered?.sourceVmId === vm.sourceVmId;
-                  const diskBytes = vm.disks.reduce((acc, d) => acc + d.sizeBytes, 0n);
-                  const diskGiB = Number(diskBytes / (1024n * 1024n * 1024n));
-                  return (
-                    <tr
-                      key={`${vm.nodeName}:${vm.sourceVmId}`}
-                      onClick={() => {
-                        setSelectedDiscovered(vm);
-                        setTargetVmName(vm.name.toLowerCase().replace(/[^a-z0-9-]+/g, "-"));
+                <input
+                  type="text"
+                  placeholder="node (e.g. epyc)"
+                  value={nodeName}
+                  onChange={(ev) => setNodeName(ev.target.value)}
+                  className="mono-telemetry h-8 rounded-[4px] border border-[#27272a] bg-[#09090b] px-2 text-[#fafafa]"
+                />
+                <label className="flex items-center gap-1.5 text-[#a1a1aa]">
+                  <input
+                    type="checkbox"
+                    checked={useStoredSecret}
+                    onChange={(ev) => {
+                      setUseStoredSecret(ev.target.checked);
+                      setDiscoveredNeedsTokenReentry(false);
+                    }}
+                  />
+                  Use stored plugin secret
+                </label>
+                <label className="flex items-center gap-1.5 text-[#a1a1aa]">
+                  <input
+                    type="checkbox"
+                    checked={allowPrivateLan}
+                    onChange={(ev) => setAllowPrivateLan(ev.target.checked)}
+                  />
+                  Allow Private LAN
+                </label>
+                <input
+                  type="text"
+                  disabled={useStoredSecret}
+                  placeholder={useStoredSecret ? "TLS pinned by secret" : "TLS SHA-256 fingerprint (optional)"}
+                  value={useStoredSecret ? "" : tlsFingerprint}
+                  onChange={(ev) => setTlsFingerprint(ev.target.value)}
+                  className="mono-telemetry h-7 rounded-[4px] border border-[#27272a] bg-[#09090b] px-2 text-[#fafafa] disabled:opacity-50"
+                />
+                {!useStoredSecret ? (
+                  <>
+                    <input
+                      type="text"
+                      placeholder="PVE Token ID"
+                      value={tokenId}
+                      onChange={(ev) => setTokenId(ev.target.value)}
+                      className="mono-telemetry h-8 rounded-[4px] border border-[#27272a] bg-[#09090b] px-2 text-[#fafafa]"
+                    />
+                    <input
+                      type="password"
+                      autoComplete="new-password"
+                      placeholder="PVE Token Secret (write-only)"
+                      value={tokenSecret}
+                      onChange={(ev) => {
+                        setTokenSecret(ev.target.value);
+                        if (ev.target.value.trim()) setDiscoveredNeedsTokenReentry(false);
                       }}
-                      className={`cursor-pointer ${
-                        selected ? "bg-[#1f1f23]" : "hover:bg-[#1f1f23]"
-                      }`}
-                    >
-                      <td className="mono-telemetry font-medium text-[#a78bfa]">
-                        {vm.name} ({vm.sourceVmId})
-                      </td>
-                      <td className="text-[#38bdf8]">{vm.powerState}</td>
-                      <td className="mono-telemetry text-[#fafafa]">{vm.vcpu}</td>
-                      <td className="mono-telemetry text-[#fafafa]">
-                        {Math.round(Number(vm.memoryMib) / 1024)} GiB
-                      </td>
-                      <td className="mono-telemetry text-[#fafafa]">{diskGiB} GiB</td>
-                      <td className="mono-telemetry text-[#a1a1aa]">
-                        {vm.nics[0]?.macAddress || "—"}
+                      className="mono-telemetry col-span-2 h-8 rounded-[4px] border border-[#27272a] bg-[#09090b] px-2 text-[#fafafa]"
+                    />
+                    {discoveredNeedsTokenReentry && !tokenSecret.trim() ? (
+                      <div
+                        data-testid="mig-reenter-token-hint"
+                        className="col-span-3 text-[11px] text-[#fbbf24]"
+                      >
+                        Re-enter PVE Token Secret before starting migration.
+                      </div>
+                    ) : null}
+                  </>
+                ) : null}
+              </div>
+              <table className="ark-table">
+                <thead>
+                  <tr>
+                    <th scope="col">VM</th>
+                    <th scope="col">State</th>
+                    <th scope="col">vCPU</th>
+                    <th scope="col">Memory</th>
+                    <th scope="col">Disk</th>
+                    <th scope="col">MAC</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {discovered.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} className="py-4 text-center text-[11px] text-[#71717a]">
+                        Run Discover VMs to inspect source hypervisor inventory.
                       </td>
                     </tr>
-                  );
-                })
-              )}
-            </tbody>
-          </table>
+                  ) : (
+                    discovered.map((vm) => {
+                      const selected = selectedDiscovered?.sourceVmId === vm.sourceVmId;
+                      const diskBytes = vm.disks.reduce((acc, d) => acc + d.sizeBytes, 0n);
+                      const diskGiB = Number(diskBytes / (1024n * 1024n * 1024n));
+                      return (
+                        <tr
+                          key={`${vm.nodeName}:${vm.sourceVmId}`}
+                          onClick={() => {
+                            setSelectedDiscovered(vm);
+                            setTargetVmName(vm.name.toLowerCase().replace(/[^a-z0-9-]+/g, "-"));
+                          }}
+                          className={`cursor-pointer ${
+                            selected ? "bg-[#1f1f23]" : "hover:bg-[#1f1f23]"
+                          }`}
+                        >
+                          <td className="mono-telemetry font-medium text-[#a78bfa]">
+                            {vm.name} ({vm.sourceVmId})
+                          </td>
+                          <td className="text-[#38bdf8]">{vm.powerState}</td>
+                          <td className="mono-telemetry text-[#fafafa]">{vm.vcpu}</td>
+                          <td className="mono-telemetry text-[#fafafa]">
+                            {Math.round(Number(vm.memoryMib) / 1024)} GiB
+                          </td>
+                          <td className="mono-telemetry text-[#fafafa]">{diskGiB} GiB</td>
+                          <td className="mono-telemetry text-[#a1a1aa]">
+                            {vm.nics[0]?.macAddress || "—"}
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </>
+          )}
         </div>
 
         <div
@@ -675,16 +773,27 @@ export function WarmMigrationView() {
           </label>
 
           <label className="block space-y-1">
-            <span className="text-[11px] text-[#a1a1aa]">NBD Pull URI (optional)</span>
+            <span className="text-[11px] text-[#a1a1aa]">NBD Pull URI (required)</span>
             <input
               type="text"
+              data-testid="mig-nbd-uri-input"
               disabled={mappingLocked}
               placeholder="nbd://192.168.100.11:10809/disk0"
               value={nbdPullUri}
               onChange={(ev) => setNbdPullUri(ev.target.value)}
               className="mono-telemetry h-8 w-full rounded-[4px] border border-[#27272a] bg-[#09090b] px-2 text-[11px] text-[#fafafa] disabled:opacity-50"
             />
+            {nbdIsTlsUnsupported ? (
+              <span className="block text-[10px] text-[#f43f5e]">
+                TLS NBD is not yet supported. Use plaintext NBD host:port/export.
+              </span>
+            ) : null}
           </label>
+          {multiDiskUnsupported ? (
+            <div className="rounded-[4px] border border-[#f43f5e]/50 bg-[#09090b] px-2.5 py-2 text-[11px] text-[#f43f5e]">
+              Multi-disk VMs are not yet supported (max 1 disk).
+            </div>
+          ) : null}
 
           <label className="flex items-center gap-1.5 text-[11px] text-[#a1a1aa]">
             <input
@@ -736,7 +845,7 @@ export function WarmMigrationView() {
         <button
           type="button"
           data-testid="mig-start-btn"
-          disabled={!isActive || !selectedDiscovered || !targetVmName.trim() || busy}
+          disabled={!canStart}
           onClick={() => void handleStart()}
           className="mt-4 w-full rounded-[4px] bg-[#8b5cf6] py-2 text-[12px] font-medium text-[#fafafa] hover:bg-[#a78bfa] disabled:opacity-40"
         >
