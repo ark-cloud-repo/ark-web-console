@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Settings2, X } from "lucide-react";
+import { type ActivityEvent } from "@ark/proto/ark/v1/activity_pb";
 import { ActionType } from "@ark/proto/ark/v1/common_pb";
 import { type PluginManifest, PluginStatus } from "@ark/proto/ark/v1/plugin_pb";
-import { pluginClient, pluginConfigClient } from "../api/client";
+import { activityClient, pluginClient, pluginConfigClient } from "../api/client";
 import { useClusterStore } from "../store/clusterStore";
 
 interface ExtensionCatalogViewProps {
@@ -97,6 +98,25 @@ export function ExtensionCatalogView({ initialSelectedId }: ExtensionCatalogView
   const [configDraft, setConfigDraft] = useState<Record<string, unknown>>({});
   const [secretDraft, setSecretDraft] = useState<Record<string, string>>({});
   const [deleteSecretKeys, setDeleteSecretKeys] = useState<Record<string, boolean>>({});
+  const [globalActivities, setGlobalActivities] = useState<ActivityEvent[]>([]);
+
+  const loadPluginActivities = async () => {
+    try {
+      const res = await activityClient.listActivities({
+        tenantId: "system",
+        query: "plugin",
+        actionFilter: ActionType.UNSPECIFIED,
+        limit: 30,
+      });
+      setGlobalActivities(res.events);
+    } catch {
+      return;
+    }
+  };
+
+  useEffect(() => {
+    void loadPluginActivities();
+  }, []);
 
   const selectedPlugin: PluginManifest | null = useMemo(
     () => plugins.find((p) => p.id === selectedId) ?? null,
@@ -140,9 +160,10 @@ export function ExtensionCatalogView({ initialSelectedId }: ExtensionCatalogView
     return { official: plugins.length, enabled, ready, degraded };
   }, [plugins]);
 
-  const pluginActivities = useMemo(
-    () =>
-      activities.filter((ev) =>
+  const pluginActivities = useMemo(() => {
+    const merged = new Map<string, ActivityEvent>();
+    for (const ev of [...globalActivities, ...activities]) {
+      if (
         ev.actions.some(
           (a) =>
             a.targetKind === "Plugin" ||
@@ -150,9 +171,12 @@ export function ExtensionCatalogView({ initialSelectedId }: ExtensionCatalogView
             a.actionType === ActionType.DISABLE_PLUGIN ||
             a.actionType === ActionType.CONFIGURE_PLUGIN
         )
-      ),
-    [activities]
-  );
+      ) {
+        merged.set(ev.id, ev);
+      }
+    }
+    return Array.from(merged.values());
+  }, [globalActivities, activities]);
 
   const handleToggle = async (plugin: PluginManifest) => {
     setBusyId(plugin.id);
@@ -170,6 +194,7 @@ export function ExtensionCatalogView({ initialSelectedId }: ExtensionCatalogView
         if (res.plugin) upsertPlugin(res.plugin);
         applyMutationReceipt(res.receipt);
       }
+      void loadPluginActivities();
     } catch (err) {
       setFeedback({
         kind: "err",
@@ -203,6 +228,7 @@ export function ExtensionCatalogView({ initialSelectedId }: ExtensionCatalogView
       setSecretDraft({});
       setDeleteSecretKeys({});
       setFeedback({ kind: "ok", text: `Saved settings for ${selectedPlugin.id}` });
+      void loadPluginActivities();
     } catch (err) {
       setFeedback({
         kind: "err",
@@ -382,7 +408,7 @@ export function ExtensionCatalogView({ initialSelectedId }: ExtensionCatalogView
           </table>
         </div>
 
-        <div className="table-region">
+        <div className="table-region" data-testid="extension-release-activity">
           <div className="flex items-center justify-between border-b border-[#27272a] px-3 py-2">
             <h2 className="text-[11px] font-medium uppercase tracking-wider text-[#a1a1aa]">
               Release activity
