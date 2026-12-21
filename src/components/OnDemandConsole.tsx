@@ -51,10 +51,22 @@ export function OnDemandConsole() {
       } for ${session.workloadName}`,
     ]);
 
+    let active = true;
+    const decoder = new TextDecoder();
+    const appendChunk = (text: string) => {
+      if (!active) return;
+      const incoming = text.split(/\r?\n/).filter((l) => l.length > 0);
+      if (incoming.length > 0) {
+        setLines((prev) => [...prev, ...incoming]);
+      }
+    };
+
     const ws = new WebSocket(url);
+    ws.binaryType = "arraybuffer";
     wsRef.current = ws;
 
     ws.onopen = () => {
+      if (!active) return;
       setWsState("connected");
       setLines((prev) => [
         ...prev,
@@ -63,26 +75,43 @@ export function OnDemandConsole() {
     };
 
     ws.onmessage = (event) => {
-      const text =
-        typeof event.data === "string"
-          ? event.data
-          : new TextDecoder().decode(event.data as ArrayBuffer);
-      const incoming = text.split(/\r?\n/).filter((l) => l.length > 0);
-      if (incoming.length > 0) {
-        setLines((prev) => [...prev, ...incoming]);
+      if (!active) return;
+      const data = event.data;
+      if (typeof data === "string") {
+        appendChunk(data);
+        return;
+      }
+      if (data instanceof ArrayBuffer) {
+        appendChunk(decoder.decode(new Uint8Array(data), { stream: true }));
+        return;
+      }
+      if (ArrayBuffer.isView(data)) {
+        appendChunk(decoder.decode(data, { stream: true }));
+        return;
+      }
+      if (typeof Blob !== "undefined" && data instanceof Blob) {
+        void data
+          .arrayBuffer()
+          .then((buf) => {
+            appendChunk(decoder.decode(new Uint8Array(buf), { stream: true }));
+          })
+          .catch(() => {});
       }
     };
 
     ws.onerror = () => {
+      if (!active) return;
       setLines((prev) => [...prev, "[error] console stream interrupted"]);
     };
 
     ws.onclose = () => {
+      if (!active) return;
       setWsState("closed");
       setLines((prev) => [...prev, "[closed] session terminated"]);
     };
 
     return () => {
+      active = false;
       ws.close();
       wsRef.current = null;
     };

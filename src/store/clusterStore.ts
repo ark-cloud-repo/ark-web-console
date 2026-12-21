@@ -117,6 +117,7 @@ export interface ClusterState {
     meta?: { talosInClusterApiAvailable?: boolean; singleNodeCluster?: boolean; nodeName?: string }
   ) => void;
   refreshNodeDisks: (nodeName?: string) => Promise<void>;
+  refreshNetworks: () => Promise<void>;
   setCreateWorkloadOpen: (open: boolean) => void;
   setCreateSubnetOpen: (open: boolean) => void;
   setCreateVolumeOpen: (open: boolean) => void;
@@ -188,6 +189,7 @@ function sameNodeDisk(a: NodeDisk, b: NodeDisk): boolean {
 function beginSessionBoundary() {
   refreshSeq += 1;
   nodeDiskRefreshSeq += 1;
+  networkRefreshSeq += 1;
   useTransactionStore.getState().resetSession();
 }
 
@@ -228,6 +230,7 @@ const fromWorkload = workloads.find((w) => w.revision?.id)?.revision?.id;
 
 let refreshSeq = 0;
 let nodeDiskRefreshSeq = 0;
+let networkRefreshSeq = 0;
 
 export const useClusterStore = createStore<ClusterState>((set, get) => ({
   tenants: ["prod-core", "staging-edge", "default"],
@@ -274,6 +277,7 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
 
   setActiveTenant: (tenant) => {
     refreshSeq += 1;
+    networkRefreshSeq += 1;
     set({
       activeTenant: tenant,
       workloads: [],
@@ -440,6 +444,34 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
       }
     }
   },
+  refreshNetworks: async () => {
+    if (get().authRequired) return;
+    const reqSeq = ++networkRefreshSeq;
+    const tenantId = get().activeTenant;
+    const startEpoch = get().sessionEpoch;
+    const [vpcsRes, subnetsRes] = await Promise.allSettled([
+      networkClient.listVpcs({ tenantId }),
+      networkClient.listSubnets({ tenantId, vpcId: "" }),
+    ]);
+    if (
+      reqSeq !== networkRefreshSeq ||
+      get().activeTenant !== tenantId ||
+      get().sessionEpoch !== startEpoch ||
+      get().authRequired
+    ) {
+      return;
+    }
+    const updates: Partial<ClusterState> = {};
+    if (vpcsRes.status === "fulfilled") {
+      updates.vpcs = vpcsRes.value.vpcs;
+    }
+    if (subnetsRes.status === "fulfilled") {
+      updates.subnets = subnetsRes.value.subnets;
+    }
+    if (Object.keys(updates).length > 0) {
+      set(updates);
+    }
+  },
   setCreateWorkloadOpen: (open) => set({ createWorkloadOpen: open }),
   setCreateSubnetOpen: (open) => set({ createSubnetOpen: open }),
   setCreateVolumeOpen: (open) => set({ createVolumeOpen: open }),
@@ -499,6 +531,7 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
   refreshAll: async () => {
     const reqSeq = ++refreshSeq;
     const diskSeq = nodeDiskRefreshSeq;
+    const netSeq = networkRefreshSeq;
     const tenantId = get().activeTenant;
     const startEpoch = get().sessionEpoch;
     if (get().authRequired) return;
@@ -539,9 +572,14 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
       workloadsRes.status === "fulfilled" ? workloadsRes.value.workloads : get().workloads;
     const images =
       imagesRes.status === "fulfilled" ? imagesRes.value.images : get().images;
-    const vpcs = vpcsRes.status === "fulfilled" ? vpcsRes.value.vpcs : get().vpcs;
+    const vpcs =
+      netSeq === networkRefreshSeq && vpcsRes.status === "fulfilled"
+        ? vpcsRes.value.vpcs
+        : get().vpcs;
     const subnets =
-      subnetsRes.status === "fulfilled" ? subnetsRes.value.subnets : get().subnets;
+      netSeq === networkRefreshSeq && subnetsRes.status === "fulfilled"
+        ? subnetsRes.value.subnets
+        : get().subnets;
     let storagePools =
       poolsRes.status === "fulfilled" ? poolsRes.value.pools : get().storagePools;
     let storageBackends = get().storageBackends;
@@ -1152,7 +1190,70 @@ export const useClusterStore = createStore<ClusterState>((set, get) => ({
       }
     };
 
+    const runTopologyStream = async () => {
+      while (!controller.signal.aborted) {
+        if (get().authRequired) {
+          await new Promise((resolve) => setTimeout(resolve, 3000));
+          continue;
+        }
+        const tenantId = get().activeTenant;
+        const startEpoch = get().sessionEpoch;
+        let seenInitial = false;
+        let pending = false;
+        let refreshing = false;
+        const triggerRefresh = () => {
+          if (refreshing) {
+            pending = true;
+            return;
+          }
+          refreshing = true;
+          void (async () => {
+            try {
+              do {
+                pending = false;
+                if (
+                  controller.signal.aborted ||
+                  get().activeTenant !== tenantId ||
+                  get().sessionEpoch !== startEpoch ||
+                  get().authRequired
+                ) {
+                  break;
+                }
+                await get().refreshNetworks();
+              } while (pending);
+            } finally {
+              refreshing = false;
+            }
+          })();
+        };
+        try {
+          for await (const _msg of networkClient.watchTopology(
+            { tenantId, vpcId: "" },
+            { signal: controller.signal }
+          )) {
+            if (
+              controller.signal.aborted ||
+              get().activeTenant !== tenantId ||
+              get().sessionEpoch !== startEpoch ||
+              get().authRequired
+            ) {
+              break;
+            }
+            if (!seenInitial) {
+              seenInitial = true;
+              continue;
+            }
+            triggerRefresh();
+          }
+        } catch {
+          if (controller.signal.aborted) break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 3000));
+      }
+    };
+
     void runWorkloadStream();
+    void runTopologyStream();
     void runImageStream();
     void runStorageBackendStream();
     void runNodeDiskStream();

@@ -518,6 +518,7 @@ export function ExtensionCatalogView({ initialSelectedId }: ExtensionCatalogView
                       <span className="mono-telemetry text-[11px]">{key}</span>
                       <input
                         type="checkbox"
+                        data-testid={`plugin-cfg-${key}`}
                         checked={Boolean(cur)}
                         onChange={(ev) =>
                           setConfigDraft((prev) => ({ ...prev, [key]: ev.target.checked }))
@@ -531,6 +532,7 @@ export function ExtensionCatalogView({ initialSelectedId }: ExtensionCatalogView
                     <label key={key} className="block space-y-1">
                       <span className="mono-telemetry text-[11px] text-[#a1a1aa]">{key}</span>
                       <select
+                        data-testid={`plugin-cfg-${key}`}
                         value={String(cur ?? schema.enum[0])}
                         onChange={(ev) =>
                           setConfigDraft((prev) => ({ ...prev, [key]: ev.target.value }))
