@@ -7539,4 +7539,24 @@ describe("Ark Phase 7 Extensions UI", () => {
     const parsedCfg = JSON.parse(String(lastCfg?.configJson ?? "{}")) as Record<string, unknown>;
     expect(parsedCfg.dryRunOnly).toBe(true);
   });
+
+  test("v0.5.3 regression: create subnet drawer closes immediately on submit before slow refresh completes", async ({
+    app,
+    screen,
+    browser,
+  }) => {
+    const state = createPhase5State();
+    state.delayRefreshMsByTenant["prod-core"] = 1200;
+    await mountPhase5Mocks(browser, state);
+    await app.open("/");
+    await screen.getByRole("button", { name: /Networks/ }).tap();
+    await screen.getByRole("button", "New Subnet").tap();
+    await screen.getByTestId("create-subnet-drawer").waitFor();
+    await screen.getByLabel("Subnet Name").fill("sub-close-check");
+    await screen.getByRole("button", "Create Subnet").tap();
+    await expect(screen.getByTestId("create-subnet-drawer")).toBeHidden();
+    await screen.getByRole("button", { name: /Workloads/ }).tap();
+    await screen.getByRole("button", { name: /Networks/ }).tap();
+    await expect(screen.getByTestId("create-subnet-drawer")).toBeHidden();
+  });
 });

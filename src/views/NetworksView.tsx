@@ -217,11 +217,10 @@ export function NetworksView() {
       });
       if (!isCurrent()) return;
       applyMutationReceipt(res.receipt, res.activity, requestTenant);
-      await refreshAll();
-      if (!isCurrent()) return;
       setSubnetName("");
       setValidationNote(null);
       setCreateSubnetOpen(false);
+      await refreshAll();
     } catch (err) {
       if (!isCurrent()) return;
       setValidationNote({
