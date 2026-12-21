@@ -83,6 +83,7 @@ export function CreateWorkloadDrawer() {
   const setLaunchImagePresetId = useClusterStore((s) => s.setLaunchImagePresetId);
   const setActiveNav = useClusterStore((s) => s.setActiveNav);
   const refreshAll = useClusterStore((s) => s.refreshAll);
+  const refreshNetworks = useClusterStore((s) => s.refreshNetworks);
   const applyMutationReceipt = useClusterStore((s) => s.applyMutationReceipt);
 
   const mode = useTransactionStore((s) => s.mode);
@@ -179,6 +180,7 @@ export function CreateWorkloadDrawer() {
     if (!open) {
       return;
     }
+    void refreshNetworks();
     const presetId = useClusterStore.getState().launchImagePresetId;
     const defaultPoolName =
       useClusterStore.getState().storagePools.find((p) => p.defaultPool)?.name ??
@@ -205,7 +207,7 @@ export function CreateWorkloadDrawer() {
     setCloudInitOpen(false);
     setCloudInitUsername("");
     setCloudInitSshKeys("");
-  }, [open, activeTenant, setLaunchImagePresetId]);
+  }, [open, activeTenant, setLaunchImagePresetId, refreshNetworks]);
 
   useEffect(() => {
     if (!open || !launchImagePresetId) return;

@@ -1,9 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import {
   ArrowRightLeft,
-  Pause,
   Play,
-  RotateCw,
   Square,
   Terminal,
   X,
@@ -388,24 +386,6 @@ export function ResourceInspector() {
             >
               <Play className="h-3 w-3 text-[#38bdf8]" />
               Start
-            </button>
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => void handlePower(PowerAction.PAUSE)}
-              className="inline-flex items-center gap-1 rounded-[4px] border border-[#27272a] bg-[#09090b] px-2 py-1 text-[11px] text-[#fafafa] hover:border-[#3f3f46]"
-            >
-              <Pause className="h-3 w-3 text-[#fbbf24]" />
-              Pause
-            </button>
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => void handlePower(PowerAction.RESTART)}
-              className="inline-flex items-center gap-1 rounded-[4px] border border-[#27272a] bg-[#09090b] px-2 py-1 text-[11px] text-[#fafafa] hover:border-[#3f3f46]"
-            >
-              <RotateCw className="h-3 w-3 text-[#a78bfa]" />
-              Restart
             </button>
             <button
               type="button"

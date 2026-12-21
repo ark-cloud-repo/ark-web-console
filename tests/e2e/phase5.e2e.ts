@@ -109,6 +109,9 @@ interface Phase5MockState {
   planUpgradeCalls: Array<Record<string, unknown>>;
   startUpgradeCalls: Array<Record<string, unknown>>;
   delayWatchTopologyMsByTenant: Record<string, number>;
+  watchTopologyScriptQueue: Array<{
+    frames: Array<{ mutateState?: () => void }>;
+  }>;
   nodes: Array<Record<string, unknown>>;
   rewired: boolean;
   restored: boolean;
@@ -363,6 +366,7 @@ function createPhase5State(): Phase5MockState {
     planUpgradeCalls: [],
     startUpgradeCalls: [],
     delayWatchTopologyMsByTenant: {},
+    watchTopologyScriptQueue: [],
     rewired: false,
     restored: false,
     plugins: [],
@@ -1735,11 +1739,14 @@ async function mountPhase5Mocks(browser: Browser, state: Phase5MockState) {
       if (delayMs > 0) {
         await new Promise((resolve) => setTimeout(resolve, delayMs));
       }
-      const topo = currentTopology(reqTenant);
-      const payload = Buffer.concat([
-        encodeConnectFrame({ topology: topo }),
-        encodeConnectEndFrame(),
-      ]);
+      const script = state.watchTopologyScriptQueue.shift();
+      const chunks = script
+        ? script.frames.map((frame) => {
+            frame.mutateState?.();
+            return encodeConnectFrame({ topology: currentTopology(reqTenant) });
+          })
+        : [encodeConnectFrame({ topology: currentTopology(reqTenant) })];
+      const payload = Buffer.concat([...chunks, encodeConnectEndFrame()]);
       await route.fulfill({
         status: 200,
         headers: CORS_HEADERS,
@@ -7375,5 +7382,161 @@ describe("Ark Phase 7 Extensions UI", () => {
         (call) => call.tenantId === "system" && call.query === "plugin"
       )
     ).toBe(true);
+  });
+
+  test("decodes binary console frames, syncs subnets via WatchTopology without reload, hides unimplemented power actions, and exposes boolean plugin testids", async ({
+    app,
+    screen,
+    browser,
+  }) => {
+    const state = createPhase5State();
+    state.subnets.push({
+      id: "sub-live",
+      tenantId: "prod-core",
+      vpcId: "vpc-prod",
+      name: "subnet-live",
+      cidrBlock: "10.20.9.0/24",
+      gatewayIp: "10.20.9.1",
+      vlanId: 90,
+      mtu: 9000,
+      natOutgoing: true,
+      allocatedIps: 0,
+      totalIps: 253,
+      synced: false,
+    });
+    const basePlugins = createPhase7Plugins(["ai-jev-mcp"]);
+    state.plugins = basePlugins.map((plugin) =>
+      plugin.id === "ai-jev-mcp"
+        ? {
+            ...plugin,
+            configJson: JSON.stringify({ model: "gemini-3.5-flash-lite", dryRunOnly: false }),
+            uiHooks: {
+              ...(plugin.uiHooks as Record<string, unknown>),
+              settingsSchemaJson: JSON.stringify({
+                properties: {
+                  model: { type: "string" },
+                  dryRunOnly: { type: "boolean" },
+                },
+              }),
+            },
+          }
+        : plugin
+    );
+    await mountPhase5Mocks(browser, state);
+    await app.open("/");
+
+    await browser.evaluate(() => {
+      const captured: { binaryType: string; pageErrors: string[] } = {
+        binaryType: "",
+        pageErrors: [],
+      };
+      window.addEventListener("error", (ev) => {
+        captured.pageErrors.push(String(ev.error?.message ?? ev.message));
+      });
+      window.addEventListener("unhandledrejection", (ev) => {
+        captured.pageErrors.push(String(ev.reason));
+      });
+      (window as unknown as { __arkWsDebug: typeof captured }).__arkWsDebug = captured;
+      class BinaryStubWebSocket {
+        readyState = 0;
+        binaryType = "blob";
+        onopen: ((ev: Event) => void) | null = null;
+        onmessage: ((ev: MessageEvent) => void) | null = null;
+        onerror: ((ev: Event) => void) | null = null;
+        onclose: ((ev: CloseEvent) => void) | null = null;
+        constructor() {
+          setTimeout(() => {
+            captured.binaryType = this.binaryType;
+            this.readyState = 1;
+            this.onopen?.(new Event("open"));
+            const enc = new TextEncoder();
+            const ab = enc.encode("console-arraybuffer-ok\n").buffer;
+            this.onmessage?.(new MessageEvent("message", { data: ab }));
+            const blob = new Blob([enc.encode("console-blob-ok\n")]);
+            this.onmessage?.(new MessageEvent("message", { data: blob }));
+          }, 15);
+        }
+        send() {}
+        close() {
+          this.readyState = 3;
+          this.onclose?.(new CloseEvent("close"));
+        }
+      }
+      (window as unknown as { WebSocket: unknown }).WebSocket = BinaryStubWebSocket;
+      return true;
+    });
+
+    await screen.getByRole("cell", "vm-db-primary-01").tap();
+    const inspector = screen.getByRole("complementary", { name: "Resource Inspector" });
+    await expect(inspector.getByRole("button", "Start")).toBeVisible();
+    await expect(inspector.getByRole("button", "Stop")).toBeVisible();
+    await expect(inspector.getByRole("button", "Pause")).toHaveCount(0);
+    await expect(inspector.getByRole("button", "Restart")).toHaveCount(0);
+
+    await inspector.getByRole("button", "Open Console").tap();
+    const consolePane = screen.getByTestId("on-demand-console");
+    await expect(consolePane).toContainText("console-arraybuffer-ok");
+    await expect(consolePane).toContainText("console-blob-ok");
+    const wsDebug = await browser.evaluate(() => {
+      return (window as unknown as { __arkWsDebug: { binaryType: string; pageErrors: string[] } }).__arkWsDebug;
+    });
+    expect(wsDebug.binaryType).toBe("arraybuffer");
+    expect(wsDebug.pageErrors).toEqual([]);
+    await consolePane.getByRole("button", { name: "Close Console" }).tap();
+
+    await screen.getByRole("button", { name: /Networks/ }).tap();
+    await expect(screen.getByRole("cell", "subnet-live")).toBeVisible();
+    await expect(screen.getByText("Reconciling")).toBeVisible();
+
+    state.watchTopologyScriptQueue.push({
+      frames: [
+        {},
+        {
+          mutateState: () => {
+            const target = state.subnets.find((s) => s.id === "sub-live");
+            if (target) {
+              target.synced = true;
+            }
+          },
+        },
+      ],
+    });
+
+    await screen.getByRole("cell", "subnet-live").waitFor();
+    const flippedToSynced = await browser.evaluate(async () => {
+      const deadline = Date.now() + 8000;
+      while (Date.now() < deadline) {
+        const rows = Array.from(document.querySelectorAll("tr"));
+        const liveRow = rows.find((tr) => tr.textContent?.includes("subnet-live"));
+        if (liveRow && liveRow.textContent?.includes("Synced")) {
+          return true;
+        }
+        await new Promise((r) => setTimeout(r, 150));
+      }
+      return false;
+    });
+    expect(flippedToSynced).toBe(true);
+
+    await screen.getByRole("button", { name: /Workloads/ }).tap();
+    await screen.getByRole("button", "New Workload").tap();
+    await screen.getByTestId("create-workload-drawer").waitFor();
+    const optionEnabled = await browser.evaluate(() => {
+      const sel = document.querySelector("#wl-subnet") as HTMLSelectElement | null;
+      if (!sel) return false;
+      const opt = Array.from(sel.options).find((o) => o.value === "sub-live");
+      return Boolean(opt && !opt.disabled && !opt.textContent?.includes("Not Ready"));
+    });
+    expect(optionEnabled).toBe(true);
+    await screen.getByRole("button", { name: "Close drawer" }).tap();
+
+    await screen.getByTestId("ext-nav-catalog").tap();
+    await screen.getByTestId("plugin-settings-btn-ai-jev-mcp").tap();
+    const dryRunToggle = screen.getByTestId("plugin-cfg-dryRunOnly");
+    await expect(dryRunToggle).toBeVisible();
+    await dryRunToggle.tap();
+    await screen.getByTestId("plugin-save-settings-btn").tap();
+    const lastCfg = state.pluginConfigCalls.at(-1);
+    const parsedCfg = JSON.parse(String(lastCfg?.configJson ?? "{}")) as Record<string, unknown>;
+    expect(parsedCfg.dryRunOnly).toBe(true);
   });
 });
