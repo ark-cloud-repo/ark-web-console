@@ -103,8 +103,8 @@ export function ExtensionCatalogView({ initialSelectedId }: ExtensionCatalogView
   const loadPluginActivities = async () => {
     try {
       const res = await activityClient.listActivities({
-        tenantId: "",
-        query: "",
+        tenantId: "system",
+        query: "plugin",
         actionFilter: ActionType.UNSPECIFIED,
         limit: 30,
       });
@@ -408,7 +408,7 @@ export function ExtensionCatalogView({ initialSelectedId }: ExtensionCatalogView
           </table>
         </div>
 
-        <div className="table-region">
+        <div className="table-region" data-testid="extension-release-activity">
           <div className="flex items-center justify-between border-b border-[#27272a] px-3 py-2">
             <h2 className="text-[11px] font-medium uppercase tracking-wider text-[#a1a1aa]">
               Release activity

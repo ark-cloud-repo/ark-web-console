@@ -117,6 +117,7 @@ interface Phase5MockState {
   failNextPluginConfigMessage: string;
   failNextTracePacketMessage: string;
   topologyWorkloadStatus?: string;
+  listActivitiesCalls: Array<Record<string, unknown>>;
   dnsSyncCalls: Array<Record<string, unknown>>;
   faasFunctions: Array<Record<string, unknown>>;
   discoveredVms: Array<Record<string, unknown>>;
@@ -368,6 +369,7 @@ function createPhase5State(): Phase5MockState {
     pluginConfigCalls: [],
     failNextPluginConfigMessage: "",
     failNextTracePacketMessage: "",
+    listActivitiesCalls: [],
     dnsSyncCalls: [],
     faasFunctions: [],
     discoveredVms: [],
@@ -1649,16 +1651,29 @@ async function mountPhase5Mocks(browser: Browser, state: Phase5MockState) {
       return;
     }
     if (url.endsWith("ActivityService/ListActivities")) {
+      state.listActivitiesCalls.push(body as Record<string, unknown>);
       const delayMs = state.delayRefreshMsByTenant[reqTenant] ?? 0;
       if (delayMs > 0) {
         await new Promise((resolve) => setTimeout(resolve, delayMs));
       }
       const filterTenant = String(body.tenantId ?? "");
-      await ok({
-        events: filterTenant
-          ? state.activities.filter((a) => String(a.tenantId || "prod-core") === filterTenant)
-          : state.activities,
-      });
+      const query = String(body.query ?? "").toLowerCase();
+      let events = filterTenant
+        ? state.activities.filter((a) => String(a.tenantId || "prod-core") === filterTenant)
+        : state.activities;
+      if (filterTenant === "system" && query === "plugin") {
+        events = events.filter((a) => {
+          const actions = (a.actions as Array<Record<string, unknown>> | undefined) ?? [];
+          return actions.some(
+            (item) =>
+              item.targetKind === "Plugin" ||
+              item.actionType === 30 ||
+              item.actionType === 31 ||
+              item.actionType === 32
+          );
+        });
+      }
+      await ok({ events });
       return;
     }
     if (url.endsWith("PluginService/ListPlugins")) {
@@ -7292,7 +7307,7 @@ describe("Ark Phase 7 Extensions UI", () => {
     state.activities = [
       {
         id: "act-plugin-global-1",
-        tenantId: "ark-plugins",
+        tenantId: "system",
         revisionId: "rev-plug-1",
         title: "Enable ai-jev-mcp",
         actor: "admin",
@@ -7300,9 +7315,26 @@ describe("Ark Phase 7 Extensions UI", () => {
         timestampUnix: "1766200000",
         actions: [
           {
-            actionType: 10,
+            actionType: 30,
             targetKind: "Plugin",
             targetName: "ai-jev-mcp",
+            stateLabel: "Synced",
+          },
+        ],
+      },
+      {
+        id: "act-other-tenant-1",
+        tenantId: "staging-edge",
+        revisionId: "rev-other-1",
+        title: "Create secret-vm",
+        actor: "other",
+        status: 1,
+        timestampUnix: "1766200001",
+        actions: [
+          {
+            actionType: 1,
+            targetKind: "VirtualMachine",
+            targetName: "secret-vm",
             stateLabel: "Synced",
           },
         ],
@@ -7330,8 +7362,18 @@ describe("Ark Phase 7 Extensions UI", () => {
     await expect(screen.getByTestId("ovn-trace-panel")).toContainText('invalid source IP ""');
     await expect(screen.getByTestId("ovn-trace-error")).toBeVisible();
 
+    await screen.getByLabel("Active Tenant").selectOption("staging-edge");
+    await expect(screen.getByTestId("ovn-trace-error")).toHaveCount(0);
+
+    state.listActivitiesCalls = [];
     await screen.getByTestId("ext-nav-catalog").tap();
-    await expect(screen.getByText("ai-jev-mcp")).toBeVisible();
-    await expect(screen.getByText("Enable ai-jev-mcp")).toBeVisible();
+    await expect(screen.getByTestId("plugin-row-ai-jev-mcp")).toBeVisible();
+    await expect(screen.getByTestId("extension-release-activity")).toContainText("Enable ai-jev-mcp");
+    await expect(screen.getByTestId("extension-release-activity")).not.toContainText("Create secret-vm");
+    expect(
+      state.listActivitiesCalls.some(
+        (call) => call.tenantId === "system" && call.query === "plugin"
+      )
+    ).toBe(true);
   });
 });

@@ -249,6 +249,7 @@ export function PatchBayCanvas() {
       setTraceSrcId("");
       setTraceDstId("");
       setTraceResult(null);
+      setTraceError(null);
       setTracing(false);
       setRewireWlId("");
       setRewireNicName("eth0");
